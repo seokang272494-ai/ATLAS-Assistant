@@ -13,8 +13,14 @@ def wake_command(text):
     match = WAKE.match(text)
     if not match:
         return None
-    # English names must be separate words, not the start of another English word.
-    return re.sub(r'^[\s,.!?，。！？:~]*', '', text[match.end():]).strip()
+    # Repeated calls are one wake event, not part of the command.
+    remainder = re.sub(r'^[\s,.!?，。！？:~]*', '', text[match.end():]).strip()
+    while remainder:
+        repeated = WAKE.match(remainder)
+        if not repeated:
+            break
+        remainder = re.sub(r'^[\s,.!?，。！？:~]*', '', remainder[repeated.end():]).strip()
+    return remainder
 
 # Modes tune decoding and pause handling using the installed local speech model.
 SPEECH_MODES = {
@@ -51,6 +57,12 @@ def extra_command(text):
         return 'volume', 'down'
     if k in ('타이머취소','타이머취소해줘','타이머꺼줘','타이머중지'):
         return 'timer_cancel', ''
+    if k in ('타이머','타이머설정','타이머설정해줘','타이머켜줘','알람','알람설정'):
+        return 'timer_help', ''
+    prefix_timer = re.fullmatch(r'타이머(?:를)?(\d{1,4})(초|분|시간)(?:설정해(?:줘|주세요)?|맞춰(?:줘|주세요)?|시작해(?:줘|주세요)?|설정)?', k)
+    if prefix_timer:
+        seconds = int(prefix_timer[1]) * {'초':1,'분':60,'시간':3600}[prefix_timer[2]]
+        return ('timer', seconds) if 1 <= seconds <= 86400 else ('timer_invalid', '')
     m = re.fullmatch(r'(?:타이머)?(\d{1,4})(초|분|시간)(?:짜리)?(?:타이머|알람)(?:를|을)?(?:설정해(?:줘|주세요)?|맞춰(?:줘|주세요)?|시작해(?:줘|주세요)?|켜(?:줘|주세요)?|설정)?', k)
     if m:
         seconds = int(m[1]) * {'초':1,'분':60,'시간':3600}[m[2]]
