@@ -31,6 +31,23 @@ SPEECH_MODES = {
     'precise': {'wake_beam': 3, 'command_beam': 5, 'wake_silence': 7, 'command_silence': 12, 'vad': True, 'prob': .82},
 }
 
+SPEECH_MODELS=('base','small','medium','large-v3-turbo','large-v3')
+SPEECH_MODEL_REPOS={'large-v3-turbo':'mobiuslabsgmbh/faster-whisper-large-v3-turbo','large-v3':'Systran/faster-whisper-large-v3'}
+
+def speech_model_candidates(chosen, gpu_failed=False):
+    chosen=chosen if chosen in SPEECH_MODELS else 'small'
+    # Do not silently load a very large CPU model following GPU failure.
+    if gpu_failed and chosen in ('large-v3','large-v3-turbo'): chosen='small'
+    return tuple(dict.fromkeys((chosen,'small','base')))
+
+def speech_decode_options(mode, standby=False, confirmation=False, conversation=False, hotwords=False, samples=0):
+    options=dict(language='ko',beam_size=1 if confirmation else mode['wake_beam'] if standby else mode['command_beam'],
+                 condition_on_previous_text=False,vad_filter=bool(not standby and not confirmation and mode['vad'] and samples>96000),
+                 temperature=0.0,without_timestamps=True)
+    if hotwords and not standby and not confirmation and not conversation and samples<=80000:
+        options['hotwords']='크롬 Chrome 구글 크롬 카카오톡 디스코드 롤 발로란트 얼불춤'
+    return options
+
 def speech_mode(value):
     return SPEECH_MODES.get(value, SPEECH_MODES['balanced'])
 
