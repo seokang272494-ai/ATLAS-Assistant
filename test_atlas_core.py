@@ -21,6 +21,30 @@ class CoreTests(unittest.TestCase):
         self.assertIsNone(features.app_request('크롬 켜지 마'))
         self.assertEqual(core.correct_app('크로움'),'크롬')
 
+    def test_game_aliases(self):
+        apps=[
+            ('League of Legends','app','league'),
+            ('리그 오브 레전드','link','league.lnk'),
+            ('VALORANT','link','valorant.lnk'),
+            ('A Dance of Fire and Ice','link','adofai.url'),
+        ]
+        for phrase,expected in (
+            ('롤 켜 줘','League of Legends'),
+            ('리그 오브 레전드 실행해 줘','League of Legends'),
+            ('발로 좀 켜 줘','VALORANT'),
+            ('발로란트 실행해 줘','VALORANT'),
+            ('얼불춤 열어 줘','A Dance of Fire and Ice'),
+            ('불과 얼음의 춤 실행해 줘','A Dance of Fire and Ice'),
+            ('얼음과 불의 춤 켜 줘','A Dance of Fire and Ice'),
+        ):
+            name=features.app_request(phrase)
+            self.assertIsNotNone(name,phrase)
+            self.assertEqual(features.match_app(core.correct_app(name),apps)[0],expected)
+        self.assertIsNone(features.app_request('롤 켜지 마'))
+        self.assertIsNone(features.app_request('발로란트가 뭐야'))
+        self.assertIsNone(features.match_app('롤',[('롤 설치','link','setup.lnk')]))
+        self.assertIsNone(features.match_app('얼불춤',[]))
+
     def test_speech_confidence(self):
         mode=core.speech_mode('balanced')
         self.assertTrue(core.speech_segment_usable(.82,-.4,mode))
