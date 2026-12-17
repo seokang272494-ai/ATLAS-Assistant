@@ -1,4 +1,5 @@
 import ctypes
+import base64
 import json
 import logging
 import math
@@ -19,12 +20,14 @@ from collections import deque
 
 from jarvis_version import VERSION
 import jarvis_updater
-from jarvis_core import wake_command, classify, local_ai, normalize, speech_mode, speech_segment_usable, chrome_voice_intent, correct_app, extra_command, AI_MODELS, selected_ai_model, installed_ai_models, pull_ai_model, PREFERENCE_OPTIONS, PREFERENCE_LABELS, read_preferences, write_preferences, preference_command
+from jarvis_core import NEURAL_VOICES, NEURAL_PACKAGE, wake_command, classify, local_ai, normalize, speech_mode, speech_segment_usable, chrome_voice_intent, correct_app, extra_command, AI_MODELS, selected_ai_model, installed_ai_models, pull_ai_model, PREFERENCE_OPTIONS, PREFERENCE_LABELS, read_preferences, write_preferences, preference_command
 from jarvis_features import CITIES, weather_request, weather, app_request, open_app, launch_app, app_status, installed_apps, blocked, ALIASES, reference_request, reference_lookup, REFERENCE_TOPICS
 
 BASE = Path(__file__).resolve().parent
 CONFIG = BASE / 'settings.json'
 PREFERENCES = BASE / 'preferences.json'
+NEURAL_PYTHON = BASE / 'neural-voice-env' / 'Scripts' / 'python.exe'
+NEURAL_READY = BASE / 'neural-voice-env' / 'atlas-ready-1.3.1'
 logging.basicConfig(filename=BASE / 'jarvis-error.log', encoding='utf-8', level=logging.INFO,
                     format='%(asctime)s %(levelname)s %(message)s')
 
@@ -72,6 +75,9 @@ class Assistant:
         self.engine = None
         self.korean_voice = False
         self.voice_choices = {}
+        self.neural_process = None
+        self.neural_responses = None
+        self.neural_failed = False
         self.last_app = None
         self.history = []
         self.history_reset = threading.Event()
@@ -105,36 +111,88 @@ class Assistant:
         if not self.korean_voice:
             self.emit('notice','한국어 Windows 음성이 없습니다. 설정의 진단 탭에서 답변을 확인할 수 있습니다.')
 
+    def close_neural_voice(self):
+        process=self.neural_process
+        self.neural_process=None
+        if process is not None:
+            try: process.terminate()
+            except OSError: pass
+
+    def neural_response(self, timeout):
+        deadline=time.monotonic()+timeout
+        while not self.stop.is_set() and time.monotonic()<deadline:
+            try:
+                line=self.neural_responses.get(timeout=.2)
+                if not line: raise OSError('Neural voice process closed')
+                return line
+            except queue.Empty: pass
+        raise TimeoutError('Neural voice timed out')
+
+    def speak_neural(self, spoken, c):
+        import winsound
+        if not NEURAL_READY.is_file() or not NEURAL_PYTHON.is_file():
+            raise OSError('Neural voice not prepared')
+        if self.neural_process is None or self.neural_process.poll() is not None:
+            process=subprocess.Popen([str(NEURAL_PYTHON),'-u',str(BASE/'jarvis_core.py'),'--neural-voice-worker'],
+                stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                encoding='utf-8',errors='replace',bufsize=1,cwd=BASE,
+                creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+            self.neural_process=process
+            responses=queue.Queue()
+            self.neural_responses=responses
+            def reader():
+                try:
+                    for line in process.stdout:
+                        responses.put(line.strip())
+                finally: responses.put('')
+            threading.Thread(target=reader,daemon=True).start()
+            if self.neural_response(45)!='READY': raise OSError('Neural voice initialization failed')
+        if self.stop.is_set(): return
+        request=json.dumps({'text':spoken,'voice':c.get('neural_voice','M1'),'rate':c.get('voice_rate','자연스럽게')},ensure_ascii=True)
+        self.neural_process.stdin.write(request+'\n')
+        self.neural_process.stdin.flush()
+        result=json.loads(self.neural_response(35))
+        audio=base64.b64decode(result['wav'],validate=True)
+        if len(audio)>24*1024*1024 or not audio.startswith(b'RIFF'):raise ValueError('Invalid neural audio')
+        if not self.stop.is_set():winsound.PlaySound(audio,winsound.SND_MEMORY)
+
     def say(self, text):
         self.emit('answer', text)
         self.emit('state', '말하는 중')
         if self.stop.is_set():
             return
         try:
+            c=config()
+            spoken=re.sub(r'[*#`_]', '', text)[:650]
+            spoken=re.sub(r'\s+',' ',spoken).strip()
+            for pattern,word in ((r'\bGoogle Chrome\b','구글 크롬'),(r'\bVALORANT\b','발로란트'),(r'\bLeague of Legends\b','리그 오브 레전드'),(r'\bA Dance of Fire and Ice\b','얼불춤'),(r'\bDiscord\b','디스코드'),(r'\bATLAS\b','아틀라스')):
+                spoken=re.sub(pattern,word,spoken,flags=re.I)
+            if c.get('voice_backend')=='neural' and not self.neural_failed:
+                try:
+                    self.speak_neural(spoken,c)
+                    self.emit('voice_backend','Supertonic 3 · 로컬 신경망')
+                    return
+                except Exception:
+                    self.close_neural_voice()
+                    self.neural_failed=True
+                    logging.warning('Neural voice unavailable; using Windows voice')
+                    self.emit('notice','신경망 음성 실패: Windows 음성으로 전환했습니다. 목소리 설정에서 재시도할 수 있습니다.')
             if self.engine is not None and self.korean_voice:
-                c=config()
+                self.emit('voice_backend','Windows · 기본 음성')
                 voice=c.get('voice_id')
                 if voice not in self.voice_choices: voice=next(iter(self.voice_choices))
                 self.engine.setProperty('voice',voice)
                 self.engine.setProperty('rate',{'차분하게':150,'자연스럽게':165,'빠르게':185}.get(c.get('voice_rate'),165))
                 self.engine.setProperty('volume',.92)
-                spoken=re.sub(r'[*#`_]', '', text)[:650]
-                spoken=re.sub(r'\s+',' ',spoken).strip()
-                for pattern,word in ((r'\bGoogle Chrome\b','구글 크롬'),(r'\bVALORANT\b','발로란트'),(r'\bLeague of Legends\b','리그 오브 레전드'),(r'\bA Dance of Fire and Ice\b','얼불춤'),(r'\bDiscord\b','디스코드'),(r'\bATLAS\b','아틀라스')):
-                    spoken=re.sub(pattern,word,spoken,flags=re.I)
-                # Separate complete sentences to allow the installed voice to
-                # apply its own punctuation and pauses.
-                for phrase in re.split(r'(?<=[.!?。])\s+',spoken):
-                    if self.stop.is_set(): break
-                    if phrase:
-                        self.engine.say(phrase)
-                        self.engine.runAndWait()
+                self.engine.say(spoken)
+                self.engine.runAndWait()
             else:
+                self.emit('voice_backend','한국어 음성 미사용')
                 import winsound
                 winsound.MessageBeep()
         except Exception:
             logging.exception('TTS playback failed')
-            self.emit('notice','음성 출력 오류: 화면에서 답변을 확인하세요.')
+            self.emit('notice','음성 출력 오류: 설정의 진단 탭에서 답변을 확인하세요.')
 
     def request_app(self, app):
         self.last_app=app
@@ -408,7 +466,7 @@ class Assistant:
         if voice:
             chrome=chrome_voice_intent(text)
             if chrome=='confirm':
-                if not self.korean_voice:
+                if not self.korean_voice and not (config().get('voice_backend')=='neural' and NEURAL_READY.is_file() and not self.neural_failed):
                     self.emit('chrome_confirm','')
                     self.emit('answer','크롬을 열라는 말인가요? 화면에서 확인해 주세요.')
                     return
@@ -744,6 +802,7 @@ class UI:
         self.ai_busy = False
         self.speech_download_busy = False
         self.voice_catalog = []
+        self.neural_setup_busy=False
         self.hide_timer = None
         self.voice_auto_hide = False
         self.auto_hide_enabled = tk.BooleanVar(value=bool(config().get('auto_hide', True)))
@@ -783,6 +842,7 @@ class UI:
         self.meter=ttk.Progressbar(left,maximum=100,style='Atlas.Horizontal.TProgressbar')
         self.meter.pack(fill='x',padx=42,pady=3)
         self.speech_backend=tk.StringVar(value='음성 엔진 준비 중')
+        self.voice_backend=tk.StringVar(value='출력 엔진: 아직 재생 전')
         self.speech_stats=tk.StringVar(value='명령: 아직 인식 시간 측정 전')
         self.wake_stats=tk.StringVar(value='호출: 아직 인식 시간 측정 전')
         controls=tk.Frame(left,bg=panel);controls.pack(pady=(13,16))
@@ -859,7 +919,8 @@ class UI:
         tk.Checkbutton(audio,text='고속 호출 모델 (CPU, base 필요 · 재시작 적용)',variable=self.fast_wake,command=lambda:self.change_setting(fast_wake=bool(self.fast_wake.get())),bg=panel,fg='#e5eff8',selectcolor='#192c42',activebackground=panel,activeforeground=cyan).pack(anchor='w',padx=16,pady=2)
         tk.Checkbutton(audio,text='음성과 주변 소음 구별 (로컬 VAD)',variable=self.voice_gate,command=lambda:self.change_setting(voice_gate=bool(self.voice_gate.get())),bg=panel,fg='#e5eff8',selectcolor='#192c42',activebackground=panel,activeforeground=cyan).pack(anchor='w',padx=16,pady=2)
         button(audio,'목소리 설정',self.voice_settings).pack(anchor='w',padx=16,pady=5)
-        label(audio,textvariable=self.speech_backend,fg=muted).pack(anchor='w',padx=16,pady=(9,2))
+        label(audio,textvariable=self.voice_backend,fg=muted).pack(anchor='w',padx=16,pady=(5,2))
+        label(audio,textvariable=self.speech_backend,fg=muted).pack(anchor='w',padx=16,pady=(5,2))
         label(audio,textvariable=self.wake_stats,fg=muted,wraplength=550).pack(anchor='w',padx=16,pady=2)
         label(audio,textvariable=self.speech_stats,fg=muted,wraplength=550).pack(anchor='w',padx=16,pady=2)
         label(general,'사용 방식',fg=cyan,font=('맑은 고딕',13,'bold')).pack(anchor='w',padx=16,pady=14)
@@ -991,28 +1052,66 @@ class UI:
             self.draw_orb()
         self.root.after(85,self.orb_tick)
 
+    def prepare_neural_voice(self, parent):
+        if self.neural_setup_busy:
+            messagebox.showinfo('ATLAS','음성 모델 준비가 진행 중입니다.',parent=parent)
+            return
+        if not messagebox.askyesno('신경망 음성 준비','Supertonic 3 패키지와 약 400MB의 모델을 다운로드합니다. 별도 Python 환경에 설치하며, 음성 및 대화는 외부 서버로 전송하지 않습니다. 인터넷 연결과 여유 공간이 필요합니다. 진행할까요?',parent=parent):
+            return
+        self.neural_setup_busy=True
+        self.notice.set('신경망 음성 준비 중 · 기존 음성은 계속 사용할 수 있습니다.')
+        def task():
+            flags=getattr(subprocess,'CREATE_NO_WINDOW',0)
+            python=Path(sys.executable).with_name('python.exe')
+            try:
+                with (BASE/'neural-setup.log').open('w',encoding='utf-8') as log:
+                    def run(args,timeout):
+                        subprocess.run(args,cwd=BASE,stdout=log,stderr=subprocess.STDOUT,check=True,timeout=timeout,creationflags=flags)
+                    if not NEURAL_PYTHON.is_file():
+                        run([str(python),'-m','venv',str(NEURAL_PYTHON.parent.parent)],180)
+                    NEURAL_READY.unlink(missing_ok=True)
+                    run([str(NEURAL_PYTHON),'-m','pip','--isolated','install','--disable-pip-version-check','--index-url','https://pypi.org/simple','--only-binary=:all:',NEURAL_PACKAGE],900)
+                    run([str(NEURAL_PYTHON),str(BASE/'jarvis_core.py'),'--prepare-neural-voice'],900)
+                    NEURAL_READY.write_text('ready',encoding='ascii')
+                self.events.put(('neural_setup_result',True))
+            except Exception:
+                logging.exception('Neural voice setup failed')
+                self.events.put(('neural_setup_result',False))
+        threading.Thread(target=task,daemon=True).start()
+
     def voice_settings(self):
         self.cancel_auto_hide()
         dialog=tk.Toplevel(self.root);dialog.title('ATLAS · 목소리')
-        dialog.transient(self.settings_window if self.settings_visible() else self.root);dialog.grab_set();dialog.geometry('460x250')
+        dialog.transient(self.settings_window if self.settings_visible() else self.root);dialog.grab_set();dialog.geometry('510x430')
         tk.Label(dialog,text='음성 출력 설정',font=('맑은 고딕',14,'bold')).pack(pady=12)
+        backend=tk.StringVar(value='신경망 음성' if config().get('voice_backend')=='neural' else 'Windows 기본 음성')
+        ttk.Combobox(dialog,textvariable=backend,values=('Windows 기본 음성','신경망 음성'),state='readonly',width=36).pack(pady=5)
         choices=list(self.voice_catalog)
         labels=[f'{name} ({i+1})' for i,(_,name) in enumerate(choices)]
-        combo=ttk.Combobox(dialog,state='readonly',values=labels,width=42);combo.pack(pady=6)
+        tk.Label(dialog,text='Windows 목소리').pack()
+        combo=ttk.Combobox(dialog,state='readonly',values=labels,width=42);combo.pack(pady=4)
         if choices:combo.current(next((i for i,(id,_) in enumerate(choices) if id==config().get('voice_id')),0))
-        else:tk.Label(dialog,text='한국어 Windows 음성을 찾지 못했습니다.').pack()
+        tk.Label(dialog,text='신경망 목소리 · M1~M5 / F1~F5').pack()
+        nv=tk.StringVar(value=config().get('neural_voice','M1'))
+        ttk.Combobox(dialog,textvariable=nv,values=NEURAL_VOICES,state='readonly').pack(pady=5)
         rate=tk.StringVar(value=config().get('voice_rate','자연스럽게'))
         ttk.Combobox(dialog,textvariable=rate,values=('차분하게','자연스럽게','빠르게'),state='readonly').pack(pady=5)
+        tk.Button(dialog,text='신경망 음성 준비 (최초 1회)',command=lambda:self.prepare_neural_voice(dialog)).pack(pady=6)
+        tk.Label(dialog,text='모델 준비 상태: '+('준비됨' if NEURAL_READY.is_file() else '미준비')+' · 준비 후 다시 설정을 열어 주세요.').pack()
         def save(preview=False):
-            kwargs={'voice_rate':rate.get()}
+            use_neural=backend.get()=='신경망 음성'
+            if use_neural and not NEURAL_READY.is_file():
+                messagebox.showinfo('ATLAS','신경망 음성을 먼저 준비해 주세요.',parent=dialog);return
+            kwargs={'voice_rate':rate.get(),'voice_backend':'neural' if use_neural else 'windows','neural_voice':nv.get()}
             if choices and combo.current()>=0:kwargs['voice_id']=choices[combo.current()][0]
             self.change_setting(**kwargs)
+            self.worker.neural_failed=False
             if preview:self.worker.typed.put('목소리 테스트')
             else:dialog.destroy()
         row=tk.Frame(dialog);row.pack(pady=10)
         tk.Button(row,text='미리 듣기',command=lambda:save(True)).pack(side='left',padx=6)
         tk.Button(row,text='저장',command=save).pack(side='left',padx=6)
-        tk.Label(dialog,text='설치된 Windows 음성만 사용합니다.').pack()
+        tk.Label(dialog,text='준비 후 오프라인 합성 · 오류 시 Windows 음성으로 복귀').pack()
 
     def app_picker(self,suggestions):
         self.cancel_auto_hide()
@@ -1400,6 +1499,7 @@ class UI:
     def quit(self):
         self.cancel_auto_hide()
         self.closed=True;self.worker.stop.set();self.worker.paused.set()
+        self.worker.close_neural_voice()
         if self.tray:
             self.tray.stop()
         self.root.destroy()
@@ -1437,6 +1537,11 @@ class UI:
                     self.show_context_actions()
                 elif kind=='reference_help': self.reference_help()
                 elif kind=='voice_catalog': self.voice_catalog=text
+                elif kind=='voice_backend': self.voice_backend.set(text)
+                elif kind=='neural_setup_result':
+                    self.neural_setup_busy=False
+                    self.notice.set('신경망 음성 준비 완료. 목소리 설정에서 선택하세요.' if text else '신경망 음성 준비 실패. neural-setup.log를 확인해 주세요.')
+                    messagebox.showinfo('ATLAS',self.notice.get(),parent=self.root)
                 elif kind=='app_result':
                     status,name=text
                     self.app_indicator.set('APP LINK  /  '+name+' · '+{'running':'프로세스 확인','requested':'실행 요청','missing':'찾지 못함','failed':'실패','blocked':'제한','unverified':'미확인'}.get(status,status))
