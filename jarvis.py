@@ -19,7 +19,7 @@ from collections import deque
 from jarvis_version import VERSION
 import jarvis_updater
 from jarvis_core import wake_command, classify, local_ai, normalize, speech_mode, speech_segment_usable, correct_app, extra_command, AI_MODELS, selected_ai_model, installed_ai_models, pull_ai_model
-from jarvis_features import CITIES, weather_request, weather, app_request, open_app
+from jarvis_features import CITIES, weather_request, weather, app_request, open_app, reference_request, reference_lookup, REFERENCE_TOPICS
 
 BASE = Path(__file__).resolve().parent
 CONFIG = BASE / 'settings.json'
@@ -282,12 +282,31 @@ class Assistant:
 
     def execute(self, text):
         k = normalize(text)
+        self.emit('reference_source','')
         if self.history_reset.is_set():
             self.history.clear()
             self.history_reset.clear()
         if k in ('대화기억지워줘','대화기록지워줘','대화초기화','대화초기화해줘'):
             self.history.clear()
             self.say('이번 실행의 대화 맥락을 초기화했습니다.')
+            return
+        if k in ('인터넷검색도움말','온라인검색도움말','검색가능한주제','백과사전주제'):
+            self.emit('reference_help','')
+            self.say('학습 주제의 온라인 백과사전을 조회할 수 있습니다. 예를 들어 광합성 검색해서 알려 줘라고 말해 보세요.')
+            return
+        topic = reference_request(text)
+        if topic is not None:
+            if not topic:
+                self.say('현재 온라인 답변은 지원되는 학습 주제만 조회합니다. 메뉴의 온라인 학습 검색 도움말에서 목록을 확인해 주세요.')
+                return
+            self.emit('state','온라인 학습 자료 조회 중')
+            try:
+                excerpt, source = reference_lookup(topic)
+                if not self.stop.is_set():
+                    self.emit('reference_source',source)
+                    self.say(excerpt+' 출처는 한국어 위키백과입니다.')
+            except (OSError,ValueError,KeyError,TypeError,IndexError):
+                self.say('온라인 자료를 확인하지 못했습니다. 인터넷 연결을 확인하거나 다른 학습 주제로 요청해 주세요.')
             return
         extra = extra_command(text)
         if extra is not None:
@@ -542,6 +561,7 @@ class UI:
         menu.add_checkbutton(label='명령 후 자동 숨기기 (10초)',variable=self.auto_hide_enabled,command=self.save_auto_hide)
         menu.add_checkbutton(label='연속 명령 듣기 (최대 2회)',variable=self.followup_enabled,command=lambda:self.change_setting(followup=bool(self.followup_enabled.get())))
         menu.add_checkbutton(label='호출 시 음성 인사 (느려질 수 있음)',variable=self.spoken_wake,command=lambda:self.change_setting(spoken_wake=bool(self.spoken_wake.get())))
+        menu.add_command(label='온라인 학습 검색 도움말',command=self.reference_help)
         menu.add_separator()
         menu.add_command(label='완전 종료',command=self.request_quit)
         menu_button.config(menu=menu);menu_button.pack(side='left',padx=4)
@@ -552,7 +572,10 @@ class UI:
         tk.Button(row3,text='업데이트 확인',command=lambda:self.check_update(True)).pack(side='left',padx=4)
         tk.Button(row3,text='업데이트 배포처 설정',command=self.set_update_repo).pack(side='left',padx=4)
         tk.Button(row3,text='AI 대화 설정',command=self.ai_settings).pack(side='left',padx=4)
-        self.notice=tk.StringVar(value='음성은 PC 내부에서 처리됩니다. 날씨 요청 시 도시 좌표만 외부 날씨 서비스로 전송됩니다.')
+        self.notice=tk.StringVar(value='음성은 PC 내부 처리. 날씨와 온라인 검색은 요청한 도시 좌표 또는 검색어만 외부 서비스로 전송합니다.')
+        self.reference_url=''
+        self.source_button=tk.Button(row3,text='자료 출처',state='disabled',command=self.open_reference_source)
+        self.source_button.pack(side='left',padx=4)
         settings=tk.Frame(root,bg='#0b1524'); settings.pack(fill='x',padx=24,pady=5)
         tk.Label(settings,text='마이크',bg='#0b1524',fg='white').grid(row=0,column=0,sticky='w')
         self.mic=ttk.Combobox(settings,state='readonly',width=36)
@@ -597,6 +620,16 @@ class UI:
         root.after(3000,lambda:self.check_update(False))
         if '--minimized' in sys.argv or '--hidden' in sys.argv:
             root.iconify()
+
+    def reference_help(self):
+        self.cancel_auto_hide()
+        topics=', '.join(dict.fromkeys(REFERENCE_TOPICS.values()))
+        messagebox.showinfo('온라인 학습 검색','한국어 위키백과의 짧은 첫 문단 발췌를 읽어 드립니다. 최신 뉴스나 모든 인터넷 검색을 지원하지 않으며, 내용은 틀릴 수 있습니다. 요청한 학습 주제만 전송합니다.\n\n예: 광합성 검색해서 알려 줘\n\n지원 주제: '+topics,parent=self.root)
+
+    def open_reference_source(self):
+        self.cancel_auto_hide()
+        if self.reference_url.startswith('https://ko.wikipedia.org/wiki/'):
+            webbrowser.open(self.reference_url)
 
     def ai_settings(self):
         self.cancel_auto_hide()
@@ -853,6 +886,10 @@ class UI:
                 elif kind in ('heard','wake_heard'): self.heard.set(text)
                 elif kind=='answer': self.answer.set(text[:650])
                 elif kind=='notice': self.notice.set(text)
+                elif kind=='reference_source':
+                    self.reference_url=text
+                    self.source_button.config(state='normal' if text else 'disabled')
+                elif kind=='reference_help': self.reference_help()
                 elif kind=='ai_progress': self.notice.set(text)
                 elif kind=='ai_result':
                     self.ai_busy=False; self.notice.set(text)
