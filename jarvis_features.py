@@ -1,5 +1,9 @@
 """Local app discovery and public weather forecasts. No command shell execution."""
 import os
+import csv
+import io
+import time
+import subprocess
 import re
 import json
 import urllib.request
@@ -178,8 +182,9 @@ def desktop_game_shortcuts():
     apps=[]
     for root in dict.fromkeys(roots):
         for path in root.glob('*'):
-            if path.suffix.lower() not in ('.lnk','.url') or normalize(path.stem) not in GAME_ALIASES or not path.is_file():
+            if path.suffix.lower() not in ('.lnk','.url') or not path.is_file():
                 continue
+            if blocked(path.stem): continue
             if path.suffix.lower()=='.url':
                 # Only existing Steam game shortcuts with an exact, known game ID.
                 try:
@@ -216,17 +221,77 @@ def installed_apps():
     apps.extend(desktop_game_shortcuts())
     return apps
 
-def open_app(query):
-    if blocked(query): return '시스템 관리 도구는 음성으로 실행하지 않습니다.'
-    a=match_app(query,installed_apps())
-    if a is None:
-        if normalize(query) in GAME_ALIASES:
-            return '설치된 게임 바로가기를 찾지 못했습니다. 게임의 바탕화면 또는 시작 메뉴 바로가기를 확인해 주세요.'
-        return f'{query} 앱을 확실히 찾지 못했습니다. 시작 메뉴에 표시된 정확한 앱 이름으로 다시 말해 주세요.'
+# Known executable names for a limited, read-only launch verification.
+KNOWN_EXECUTABLES = {
+    'chrome': ('chrome.exe',), 'googlechrome': ('chrome.exe',), '크롬': ('chrome.exe',), '구글크롬': ('chrome.exe',),
+    '엣지': ('msedge.exe',), 'microsoftedge': ('msedge.exe',), 'edge': ('msedge.exe',),
+    '카카오톡': ('KakaoTalk.exe',), '카톡': ('KakaoTalk.exe',), 'kakaotalk': ('KakaoTalk.exe',),
+    '디스코드': ('Discord.exe',), 'discord': ('Discord.exe',),
+    '스팀': ('steam.exe',), 'steam': ('steam.exe',),
+    '워드': ('WINWORD.EXE',), 'word': ('WINWORD.EXE',),
+    '엑셀': ('EXCEL.EXE',), 'excel': ('EXCEL.EXE',),
+    '파워포인트': ('POWERPNT.EXE',), '피피티': ('POWERPNT.EXE',),
+}
+for aliases,exes in ((GAME_NAMES['leagueoflegends'],('LeagueClient.exe','LeagueClientUx.exe')),
+                      (GAME_NAMES['valorant'],('VALORANT.exe','VALORANT-Win64-Shipping.exe')),
+                      (GAME_NAMES['adanceoffireandice'],('A Dance of Fire and Ice.exe',))):
+    for alias in aliases: KNOWN_EXECUTABLES[alias]=exes
+
+def running_process_names():
+    exe=Path(os.environ.get('SystemRoot',r'C:\Windows'))/'System32'/'tasklist.exe'
+    result=subprocess.run([str(exe),'/FO','CSV','/NH'],capture_output=True,
+                          timeout=3,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+    if result.returncode: return set()
+    return {row[0].lower() for row in csv.reader(io.StringIO(result.stdout.decode('mbcs',errors='replace'))) if row}
+
+def app_candidates(query, apps):
+    """Suggestions only; fuzzy results never automatically execute."""
+    import difflib
+    k=normalize(query)
+    if not k or blocked(k) or len(k)<2: return []
+    ranked=[]
+    for name,kind,target in apps:
+        if blocked(name): continue
+        n=normalize(name)
+        score=difflib.SequenceMatcher(None,k,n).ratio()
+        if score>=.55: ranked.append((score,name))
+    return list(dict.fromkeys(name for _,name in sorted(ranked,reverse=True)))[:5]
+
+def app_status(query, fetch=running_process_names):
+    names=KNOWN_EXECUTABLES.get(normalize(query),())
+    if not names: return None
+    try:
+        running=fetch()
+        return any(n.lower() in running for n in names)
+    except (OSError,ValueError,subprocess.SubprocessError,LookupError):
+        return None
+
+def launch_app(query, apps=None, verify=True):
+    if blocked(query): return 'blocked',query,[]
+    apps=installed_apps() if apps is None else apps
+    a=match_app(query,apps)
+    if a is None: return 'missing',query,app_candidates(query,apps)
     name,kind,target=a
-    if kind=='app':
-        import subprocess
-        exe=Path(os.environ.get('SystemRoot',r'C:\Windows'))/'explorer.exe'
-        subprocess.Popen([str(exe),'shell:AppsFolder\\'+target],shell=False)
-    else: os.startfile(target)
-    return f'{name} 실행을 요청했습니다.'
+    try:
+        if kind=='app':
+            exe=Path(os.environ.get('SystemRoot',r'C:\Windows'))/'explorer.exe'
+            subprocess.Popen([str(exe),'shell:AppsFolder\\'+target],shell=False)
+        elif kind=='link':
+            os.startfile(target)
+        else:
+            return 'failed',name,[]
+    except (OSError,ValueError):
+        return 'failed',name,[]
+    if verify and normalize(query) in KNOWN_EXECUTABLES:
+        # A process is evidence of activity, not proof a game is ready to play.
+        time.sleep(.6)
+        if app_status(query) is True: return 'running',name,[]
+    return 'requested',name,[]
+
+def open_app(query):
+    status,name,_=launch_app(query)
+    return {'blocked':'시스템 관리 도구는 음성으로 실행하지 않습니다.',
+            'missing':f'{name} 앱을 찾지 못했습니다. 앱 목록을 확인해 주세요.',
+            'failed':f'{name} 실행 요청에 실패했습니다.',
+            'running':f'{name} 실행 중인 프로세스를 확인했습니다.',
+            'requested':f'{name} 실행을 요청했습니다. 시작 완료 여부는 아직 확인되지 않았습니다.'}[status]
