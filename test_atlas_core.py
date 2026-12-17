@@ -46,6 +46,26 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(features.launch_app('PowerShell',apps)[0],'blocked')
         self.assertEqual(features.launch_app('unknown',[],verify=False)[0],'missing')
 
+    def test_launch_fallback(self):
+        apps=[('League of Legends','app','riot-app'),('리그 오브 레전드','link','riot.lnk')]
+        self.assertEqual(features.launch_routes('롤',apps)[0][1],'link')
+        with patch.object(features,'standard_app',return_value=None), patch.object(features,'execute_launch_route',side_effect=[OSError('shortcut failed'),None]) as launch:
+            self.assertEqual(features.launch_app('롤',apps,verify=False)[0],'requested')
+            self.assertEqual(launch.call_count,2)
+        with patch.object(features,'standard_app',return_value=None), patch.object(features,'execute_launch_route') as launch:
+            self.assertEqual(features.launch_app('롤',apps,verify=False)[0],'requested')
+            self.assertEqual(launch.call_count,1)
+        with patch.object(features,'standard_app',return_value=None), patch.object(features,'execute_launch_route',side_effect=OSError('failed')):
+            self.assertEqual(features.launch_app('롤',apps,verify=False)[0],'failed')
+
+    def test_direct_launch_preferred(self):
+        route=('Google Chrome','known_exe','chrome.exe')
+        with patch.object(features,'standard_app',return_value=route), patch.object(features,'execute_launch_route') as launch:
+            self.assertEqual(features.launch_app('크롬',[],verify=False)[0],'requested')
+            launch.assert_called_once_with(route)
+        self.assertEqual(features.app_request('아틀라스 크롬 열어 줄 수 있어'),'크롬')
+        self.assertEqual(features.match_app('chrome',[('Google Chrome','app','chrome')])[0],'Google Chrome')
+
     def test_game_aliases(self):
         apps=[
             ('League of Legends','app','league'),
