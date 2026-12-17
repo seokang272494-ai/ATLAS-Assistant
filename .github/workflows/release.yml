@@ -58,6 +58,8 @@ jobs:
           git add -- jarvis.py jarvis_core.py jarvis_features.py setup_model.py jarvis_version.py jarvis_updater.py jarvis_apply.py
           git commit -m 'Import ATLAS 0.7.1 source files'
           git push origin HEAD:main
+      - name: Test command parsing and local AI helpers
+        run: python -m unittest -v test_atlas_core
       - name: Build validated update archive
         id: pack
         shell: bash
