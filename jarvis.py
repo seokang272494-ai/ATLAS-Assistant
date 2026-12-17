@@ -18,7 +18,7 @@ from collections import deque
 
 from jarvis_version import VERSION
 import jarvis_updater
-from jarvis_core import wake_command, classify, local_ai, normalize, speech_mode, correct_app, extra_command, AI_MODELS, selected_ai_model, installed_ai_models, pull_ai_model
+from jarvis_core import wake_command, classify, local_ai, normalize, speech_mode, speech_segment_usable, correct_app, extra_command, AI_MODELS, selected_ai_model, installed_ai_models, pull_ai_model
 from jarvis_features import CITIES, weather_request, weather, app_request, open_app
 
 BASE = Path(__file__).resolve().parent
@@ -129,11 +129,12 @@ class Assistant:
         except Exception:
             rate = int(device['default_samplerate'])
         block = int(rate * .1)
-        pre = deque(maxlen=9)
+        pre = deque(maxlen=5)
         frames = []
         silence = 0
         noise = 25.0
         voiced = 0
+        last_voice = None
         mode = speech_mode(c.get('speech_mode', 'balanced'))
         sensitivity = float(c.get('sensitivity', 3))
         floor = {1:100, 2:55, 3:30}.get(sensitivity,65)
@@ -157,6 +158,7 @@ class Assistant:
                 except queue.Empty:
                     continue
                 samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32)
+                samples -= samples.mean()
                 rms = float(np.sqrt(np.mean(samples * samples)))
                 self.emit('level', min(100, round(rms / 20)))
                 threshold = max(floor, noise * multiplier)
@@ -166,35 +168,59 @@ class Assistant:
                         frames.extend(pre)
                         frames.append(raw)
                         voiced = 1
+                        last_voice = time.monotonic()
                     else:
                         pre.append(raw)
                         noise = noise * .95 + rms * .05
                 else:
                     frames.append(raw)
                     silence = 0 if active else silence + 1
-                    if active: voiced += 1
+                    if active:
+                        voiced += 1
+                        last_voice = time.monotonic()
                     if silence >= (mode['wake_silence'] if standby else mode['command_silence']) or len(frames) >= (100 if standby else 180):
                         if voiced < 2:
-                            frames.clear(); pre.clear(); silence = 0; voiced = 0
+                            frames.clear(); pre.clear(); silence = 0; voiced = 0; last_voice = None
                             continue
                         break
         if not frames or self.stop.is_set() or self.paused.is_set() or (standby and self.manual.is_set()):
             return None
+        # Keep a short trailing margin without decoding the whole pause.
+        trim = max(0, silence - 2)
+        if trim and len(frames) > trim:
+            frames = frames[:-trim]
+        self.last_voice = last_voice
         wave = np.frombuffer(b''.join(frames), dtype=np.int16).astype(np.float32) / 32768.0
         if rate != 16000:
             wave = np.interp(np.arange(round(len(wave) * 16000 / rate)) * rate / 16000,
                              np.arange(len(wave)), wave).astype(np.float32)
+        if wave.size:
+            wave -= wave.mean()
+            # Mild gain for quiet inputs; avoid clipping or aggressive noise amplification.
+            peak = float(np.max(np.abs(wave)))
+            if .005 <= peak < .35:
+                wave *= min(3.0, .35 / peak)
         return wave
 
     def transcribe(self, wave, standby=False):
         if wave is None:
             return ''
         mode = speech_mode(config().get('speech_mode', 'balanced'))
+        started = time.monotonic()
+        self.emit('state','음성 인식 중')
+        # Short clips have already passed the local endpoint detector; a second
+        # VAD pass can remove weak syllables. Use it only for long commands.
         options = dict(language='ko', beam_size=mode['wake_beam'] if standby else mode['command_beam'],
-                       condition_on_previous_text=False, vad_filter=(not standby and mode['vad']),
-                       temperature=0.0, hotwords=None if standby else '카카오톡 크롬 디스코드 엑셀 파워포인트 날씨 기온 타이머 유튜브 네이버 구글 볼륨')
+                       condition_on_previous_text=False, vad_filter=(not standby and mode['vad'] and len(wave) > 96000),
+                       temperature=0.0, without_timestamps=True)
         segments, _ = self.model.transcribe(wave, **options)
-        return ' '.join(s.text.strip() for s in segments if s.no_speech_prob < mode['prob']).strip()
+        result = ' '.join(seg.text.strip() for seg in segments
+                          if speech_segment_usable(seg.no_speech_prob, seg.avg_logprob, mode)).strip()
+        done = time.monotonic()
+        last = getattr(self,'last_voice',None)
+        endpoint = max(0,started-last) if last is not None else 0
+        self.emit('speech_stats', f'마지막 인식: 말 끝 대기 {endpoint:.2f}초 / 변환 {done-started:.2f}초')
+        return result
 
     def execute(self, text):
         k = normalize(text)
@@ -366,11 +392,13 @@ class Assistant:
                     self.emit('state', '호출 성공 · 명령 대기')
                     try:
                         import winsound
-                        winsound.Beep(880, 130)
+                        winsound.Beep(880, 70)
                     except Exception:
                         pass
                     if not command:
-                        self.say('네, 말씀해 주세요.')
+                        self.emit('answer','말씀해 주세요. (알림음 후 명령)')
+                        if config().get('spoken_wake',False):
+                            self.say('네, 말씀해 주세요.')
                         if self.paused.is_set() or self.stop.is_set():
                             continue
                         self.emit('state','듣는 중 · 지금 말씀해 주세요')
@@ -437,6 +465,7 @@ class UI:
         self.voice_auto_hide = False
         self.auto_hide_enabled = tk.BooleanVar(value=bool(config().get('auto_hide', True)))
         self.followup_enabled = tk.BooleanVar(value=bool(config().get('followup', True)))
+        self.spoken_wake = tk.BooleanVar(value=bool(config().get('spoken_wake', False)))
         root.bind_all('<ButtonPress>', self.cancel_auto_hide, add='+')
         root.bind_all('<KeyPress>', self.cancel_auto_hide, add='+')
         root.title('ATLAS // 개인 음성 비서')
@@ -461,6 +490,7 @@ class UI:
         menu=tk.Menu(menu_button,tearoff=False)
         menu.add_checkbutton(label='명령 후 자동 숨기기 (10초)',variable=self.auto_hide_enabled,command=self.save_auto_hide)
         menu.add_checkbutton(label='연속 명령 듣기 (최대 2회)',variable=self.followup_enabled,command=lambda:self.change_setting(followup=bool(self.followup_enabled.get())))
+        menu.add_checkbutton(label='호출 시 음성 인사 (느려질 수 있음)',variable=self.spoken_wake,command=lambda:self.change_setting(spoken_wake=bool(self.spoken_wake.get())))
         menu.add_separator()
         menu.add_command(label='완전 종료',command=self.request_quit)
         menu_button.config(menu=menu);menu_button.pack(side='left',padx=4)
@@ -495,6 +525,8 @@ class UI:
         selected=config().get('speech_mode','balanced')
         self.speech.current(modes.index(selected) if selected in modes else 1)
         self.speech.bind('<<ComboboxSelected>>',lambda e:self.change_setting(speech_mode=modes[self.speech.current()]))
+        self.speech_stats=tk.StringVar(value='마지막 인식: 아직 측정되지 않음')
+        tk.Label(settings,textvariable=self.speech_stats,bg='#0b1524',fg='#92aabd',anchor='w').grid(row=4,column=0,columnspan=4,sticky='ew',pady=3)
         settings.columnconfigure(1,weight=1)
         typedrow=tk.Frame(root,bg='#0b1524'); typedrow.pack(fill='x',padx=24,pady=5)
         self.input=tk.Entry(typedrow,font=('맑은 고딕',11));self.input.pack(side='left',fill='x',expand=True)
@@ -638,7 +670,7 @@ class UI:
     def change_setting(self, **kwargs):
         try:
             save_config(**kwargs)
-            if 'mic_device' in kwargs or 'sensitivity' in kwargs: self.worker.reset_mic.set()
+            if any(k in kwargs for k in ('mic_device','sensitivity','speech_mode')): self.worker.reset_mic.set()
         except Exception: self.notice.set('설정을 저장하지 못했습니다.')
 
     def refresh_mics(self):
@@ -753,6 +785,7 @@ class UI:
                     if text in ('마이크 꺼짐','말하는 중','생각하는 중','날씨 조회 중'): self.meter['value']=0
                     self.pause_button.config(text='마이크 켜기' if self.worker.paused.is_set() else '마이크 끄기')
                 elif kind=='level': self.meter['value']=text
+                elif kind=='speech_stats': self.speech_stats.set(text)
                 elif kind in ('heard','wake_heard'): self.heard.set(text)
                 elif kind=='answer': self.answer.set(text[:650])
                 elif kind=='notice': self.notice.set(text)
