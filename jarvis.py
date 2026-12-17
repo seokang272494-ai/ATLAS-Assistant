@@ -1,4 +1,5 @@
 import ctypes
+import inspect
 import base64
 import json
 import logging
@@ -20,7 +21,7 @@ from collections import deque
 
 from jarvis_version import VERSION
 import jarvis_updater
-from jarvis_core import NEURAL_VOICES, NEURAL_QUALITY, NEURAL_PACKAGE, VOICE_PRESETS, dialogue_control, flexible_builtin, intent_worth_checking, intent_candidate, wake_command, classify, local_ai, normalize, speech_mode, speech_segment_usable, chrome_voice_intent, correct_app, extra_command, AI_MODELS, selected_ai_model, installed_ai_models, pull_ai_model, PREFERENCE_OPTIONS, PREFERENCE_LABELS, read_preferences, write_preferences, preference_command
+from jarvis_core import SPEECH_MODELS, SPEECH_MODEL_REPOS, speech_model_candidates, speech_decode_options, NEURAL_VOICES, NEURAL_QUALITY, NEURAL_PACKAGE, VOICE_PRESETS, dialogue_control, flexible_builtin, intent_worth_checking, intent_candidate, wake_command, classify, local_ai, normalize, speech_mode, speech_segment_usable, chrome_voice_intent, correct_app, extra_command, AI_MODELS, selected_ai_model, installed_ai_models, pull_ai_model, PREFERENCE_OPTIONS, PREFERENCE_LABELS, read_preferences, write_preferences, preference_command
 from jarvis_features import CITIES, weather_request, weather, app_request, open_app, launch_app, app_status, installed_apps, blocked, match_app, ALIASES, reference_request, reference_lookup, REFERENCE_TOPICS
 
 BASE = Path(__file__).resolve().parent
@@ -365,13 +366,14 @@ class Assistant:
         self.last_capture_stats=f'녹음 {len(wave)/16000:.2f}초 · {rate}Hz · '+('음성 감지' if voice_gate else '신호 감지')
         return wave
 
-    def load_speech_model(self, allow_gpu=False):
+    def load_speech_model(self, allow_gpu=False, gpu_failed=False):
         # Only use the already installed local models. No driver installation or
         # external requests, and a GPU failure must not stop CPU voice operation.
         threads = max(1, min(8, (os.cpu_count() or 2)//2))
         chosen = config().get('speech_model','small')
-        chosen = chosen if chosen in ('base','small','medium') else 'small'
-        candidates = tuple(dict.fromkeys((chosen,'small','base')))
+        chosen = chosen if chosen in SPEECH_MODELS else 'small'
+        candidates = speech_model_candidates(chosen,gpu_failed)
+        source=SPEECH_MODEL_REPOS.get(chosen,chosen)
         self.model = None
         if allow_gpu:
             try:
@@ -380,7 +382,7 @@ class Assistant:
                     supported = ctranslate2.get_supported_compute_types('cuda')
                     compute = next((x for x in ('int8_float16','float16','int8_float32') if x in supported),None)
                     if compute:
-                        self.model = self.whisper_factory(chosen,device='cuda',compute_type=compute,
+                        self.model = self.whisper_factory(source,device='cuda',compute_type=compute,
                             download_root=str(BASE/'models'),local_files_only=True,cpu_threads=threads)
                         # The actual decoder can fail even if initialization succeeded.
                         # A short synthetic input checks runtime library availability.
@@ -394,11 +396,15 @@ class Assistant:
             except Exception:
                 logging.exception('GPU speech initialization failed; falling back')
             self.model = None
-            self.emit('notice','GPU 가속을 사용할 수 없어 기존 CPU 음성 인식을 사용합니다.')
+            candidates=speech_model_candidates(chosen,gpu_failed=True)
+            self.emit('notice','GPU 가속을 사용할 수 없어 CPU 음성 인식을 사용합니다. 실제 모델은 음성 설정에서 확인하세요.')
         for name in candidates:
             try:
-                self.model = self.whisper_factory(name,device='cpu',compute_type='int8',
+                self.model = self.whisper_factory(SPEECH_MODEL_REPOS.get(name,name),device='cpu',compute_type='int8',
                     download_root=str(BASE/'models'),local_files_only=True,cpu_threads=threads)
+                # Validate and warm up on the chosen backend before listening.
+                segments,_=self.model.transcribe(self.np.zeros(16000,dtype=self.np.float32),language='ko',beam_size=1,without_timestamps=True,temperature=0.0)
+                list(segments)
                 self.speech_device = 'cpu'
                 self.speech_model_name = name
                 self.emit('speech_backend',f'Whisper {name} · CPU')
@@ -414,16 +420,13 @@ class Assistant:
         mode = speech_mode(config().get('speech_mode', 'balanced'))
         started = time.monotonic()
         self.emit('state','음성 인식 중')
-        # Short clips have already passed the local endpoint detector; a second
-        # VAD pass can remove weak syllables. Use it only for long commands.
-        options = dict(language='ko', beam_size=mode['wake_beam'] if standby else mode['command_beam'],
-                       condition_on_previous_text=False, vad_filter=(not standby and mode['vad'] and len(wave) > 96000),
-                       temperature=0.0, without_timestamps=True)
-        # Bias only short active commands toward familiar names; never inject
-        # a forced wake word into the always-listening standby decoder.
-        if not standby and not confirmation and not self.conversation_active and len(wave) <= 80000:
-            options['hotwords']='크롬 Chrome 구글 크롬 카카오톡 디스코드 롤 발로란트 얼불춤'
         decoder=self.wake_model if standby and self.wake_model is not None else self.model
+        try:
+            supports_hotwords='hotwords' in inspect.signature(decoder.transcribe).parameters
+        except (TypeError,ValueError):
+            supports_hotwords=False
+        options=speech_decode_options(mode,standby,confirmation,self.conversation_active,
+            supports_hotwords and bool(config().get('app_hotwords',True)),len(wave))
         def decode(opts):
             segments, _ = decoder.transcribe(wave, **opts)
             return list(segments)
@@ -438,7 +441,7 @@ class Assistant:
                 raise
             else:
                 logging.exception('GPU decode failed; falling back to CPU')
-                self.load_speech_model(allow_gpu=False)
+                self.load_speech_model(allow_gpu=False, gpu_failed=True)
                 decoder=self.model
                 segments=decode(options)
 
@@ -453,6 +456,10 @@ class Assistant:
                 if speech_segment_usable(seg.no_speech_prob,seg.avg_logprob,mode)).strip()
             if wake_command(refined):
                 result=refined
+            else:
+                # The command portion was not confirmed by the stronger model.
+                # Ask for a fresh command instead of executing the weaker guess.
+                result='아틀라스'
         # No redundant retry for "그럼": it will need explicit confirmation
         # regardless of the alternative, so a second pass only adds latency.
         if not result and not standby and not confirmation and mode['command_beam']<5 and len(wave)>=4800 and not self.stop.is_set() and not self.paused.is_set():
@@ -762,6 +769,16 @@ class Assistant:
                     self.emit('heard',typed[1]+' 실행' if isinstance(typed,tuple) else typed)
                     try:
                         if isinstance(typed,tuple) and typed[0]=='launch_selected': self.request_app(typed[1])
+                        elif typed==('speech_test','마이크 테스트'):
+                            if self.paused.is_set():
+                                self.emit('notice','마이크가 꺼져 있습니다. 먼저 켜 주세요.')
+                            else:
+                                self.emit('state','음성 인식 테스트 · 실행 안 함')
+                                wave=self.capture(timeout=10,ready=True)
+                                result=self.transcribe(wave,confirmation=True)
+                                self.emit('heard',result or '(인식 결과 없음)')
+                                self.emit('answer','테스트 완료: 인식한 내용은 실행하지 않았습니다.')
+                                self.emit('notice','음성 인식 테스트 완료. 진단 탭에서 인식한 말을 확인하세요.')
                         else: self.execute(typed)
                     except Exception:
                         logging.exception('Typed command failed'); self.say('명령을 처리하지 못했습니다.')
@@ -946,7 +963,7 @@ class UI:
         win.withdraw()
         self.settings_window=win
         win.title('ATLAS | Control Center')
-        win.geometry('680x620')
+        win.geometry('680x680')
         win.minsize(620,560)
         win.configure(bg=bg)
         win.transient(self.root)
@@ -995,8 +1012,10 @@ class UI:
         button(settings,'음성 모델',self.speech_model_settings).grid(row=3,column=2)
         self.fast_wake=tk.BooleanVar(value=bool(config().get('fast_wake',False)))
         self.voice_gate=tk.BooleanVar(value=bool(config().get('voice_gate',True)))
+        self.app_hotwords=tk.BooleanVar(value=bool(config().get('app_hotwords',True)))
         tk.Checkbutton(audio,text='고속 호출 모델 (CPU, base 필요 · 재시작 적용)',variable=self.fast_wake,command=lambda:self.change_setting(fast_wake=bool(self.fast_wake.get())),bg=panel,fg='#e5eff8',selectcolor='#192c42',activebackground=panel,activeforeground=cyan).pack(anchor='w',padx=16,pady=2)
         tk.Checkbutton(audio,text='음성과 주변 소음 구별 (로컬 VAD)',variable=self.voice_gate,command=lambda:self.change_setting(voice_gate=bool(self.voice_gate.get())),bg=panel,fg='#e5eff8',selectcolor='#192c42',activebackground=panel,activeforeground=cyan).pack(anchor='w',padx=16,pady=2)
+        tk.Checkbutton(audio,text='앱 이름 우선 인식 (일반 대화에는 적용하지 않음)',variable=self.app_hotwords,command=lambda:self.change_setting(app_hotwords=bool(self.app_hotwords.get())),bg=panel,fg='#e5eff8',selectcolor='#192c42',activebackground=panel,activeforeground=cyan).pack(anchor='w',padx=16,pady=2)
         button(audio,'목소리 설정',self.voice_settings).pack(anchor='w',padx=16,pady=5)
         label(audio,textvariable=self.voice_backend,fg=muted).pack(anchor='w',padx=16,pady=(5,2))
         label(audio,textvariable=self.speech_backend,fg=muted).pack(anchor='w',padx=16,pady=(5,2))
@@ -1004,6 +1023,7 @@ class UI:
         label(audio,textvariable=self.speech_stats,fg=muted,wraplength=550).pack(anchor='w',padx=16,pady=2)
         label(diagnostics,textvariable=self.ai_latency,fg=muted,wraplength=550).pack(anchor='w',padx=18,pady=4)
         label(diagnostics,textvariable=self.tts_latency,fg=muted,wraplength=550).pack(anchor='w',padx=18,pady=2)
+        button(diagnostics,'음성 인식 테스트 (명령 실행 안 함)',lambda:self.worker.typed.put(('speech_test','마이크 테스트'))).pack(anchor='w',padx=18,pady=3)
         label(general,'사용 방식',fg=cyan,font=('맑은 고딕',13,'bold')).pack(anchor='w',padx=16,pady=14)
         for text,var,action in (
             ('명령 후 자동 숨기기 (10초)',self.auto_hide_enabled,self.save_auto_hide),
@@ -1239,19 +1259,19 @@ class UI:
             return
         dialog=tk.Toplevel(self.root);dialog.title('ATLAS · 음성 인식 모델')
         dialog.transient(self.settings_window if self.settings_visible() else self.root);dialog.grab_set()
-        dialog.geometry('470x290')
+        dialog.geometry('530x350')
         tk.Label(dialog,text='음성 인식 모델 선택',font=('맑은 고딕',14,'bold')).pack(pady=10)
-        tk.Label(dialog,text='base: 빠른 처리 / small: 기본 균형 / medium: 더 큰 모델\nmedium은 PC 사양에 따라 느릴 수 있고 추가 다운로드가 필요합니다.\n음성 녹음은 외부로 전송하지 않습니다.',justify='left').pack(pady=8)
+        tk.Label(dialog,text='base / small: 경량 CPU용\nmedium: 정확도 우선\nlarge-v3-turbo: 고성능 다국어 모델 (GPU 권장)\nlarge-v3: 정확도 우선, 연산 부담 큼\n모델은 PC에 설치하며 음성은 외부로 전송하지 않습니다.',justify='left').pack(pady=8)
         selected=tk.StringVar(value=config().get('speech_model','small'))
-        ttk.Combobox(dialog,textvariable=selected,values=('base','small','medium'),state='readonly').pack(pady=6)
+        ttk.Combobox(dialog,textvariable=selected,values=SPEECH_MODELS,state='readonly').pack(pady=6)
         def save():
-            if selected.get() not in ('base','small','medium'):return
+            if selected.get() not in SPEECH_MODELS:return
             self.change_setting(speech_model=selected.get())
             self.notice.set('음성 모델 설정 저장. 모델 준비 후 완전 종료하고 다시 실행하세요.')
             dialog.destroy()
         def download():
             model=selected.get()
-            if model not in ('base','small','medium'):return
+            if model not in SPEECH_MODELS:return
             if not messagebox.askyesno('모델 다운로드',f'{model} 음성 모델을 공식 모델 저장소에서 내려받을까요? 저장 공간과 인터넷이 필요합니다.',parent=dialog):return
             dialog.destroy()
             self.speech_download_busy=True
@@ -1259,7 +1279,7 @@ class UI:
             def task():
                 try:
                     from faster_whisper.utils import download_model
-                    download_model(model,cache_dir=str(BASE/'models'))
+                    download_model(SPEECH_MODEL_REPOS.get(model,model),cache_dir=str(BASE/'models'))
                     self.events.put(('speech_download_result',(True,model)))
                 except Exception:
                     logging.exception('Speech model download failed')
