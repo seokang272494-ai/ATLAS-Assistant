@@ -1,0 +1,46 @@
+name: ATLAS release
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [jarvis_version.py]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build validated update archive
+        id: pack
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, re, zipfile
+          from pathlib import Path
+          files = ('jarvis.py','jarvis_core.py','jarvis_features.py','setup_model.py','jarvis_version.py','jarvis_updater.py','jarvis_apply.py')
+          match = re.fullmatch(r"VERSION\s*=\s*['\"](\d{1,5}\.\d{1,5}\.\d{1,5})['\"]\s*", Path('jarvis_version.py').read_text())
+          if not match:
+              raise ValueError('Invalid version')
+          with zipfile.ZipFile('JARVIS_release.zip', 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+              for name in files:
+                  path = Path(name)
+                  if path.is_symlink() or not path.is_file() or path.stat().st_size > 1024*1024:
+                      raise ValueError(name)
+                  compile(path.read_bytes(), name, 'exec')
+                  archive.write(path, name)
+          if Path('JARVIS_release.zip').stat().st_size > 8*1024*1024:
+              raise ValueError('Archive too large')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print('tag=v'+match.group(1), file=output)
+          PY
+      - name: Publish new version (never replace an existing release)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.pack.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release already exists. Use a new version."
+            exit 0
+          fi
+          gh release create "$TAG" JARVIS_release.zip --target "$GITHUB_SHA" --title "ATLAS $TAG" --notes "ATLAS desktop update. Installation requires approval in the app."
