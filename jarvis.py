@@ -191,7 +191,7 @@ class Assistant:
         mode = speech_mode(config().get('speech_mode', 'balanced'))
         options = dict(language='ko', beam_size=mode['wake_beam'] if standby else mode['command_beam'],
                        condition_on_previous_text=False, vad_filter=(not standby and mode['vad']),
-                       temperature=0.0, hotwords='아틀라스, 헤이 아틀라스, Atlas, 크롬, 카카오톡, 날씨, 타이머' if standby else '카카오톡 크롬 디스코드 엑셀 파워포인트 날씨 기온 타이머 유튜브 네이버 구글 볼륨')
+                       temperature=0.0, hotwords=None if standby else '카카오톡 크롬 디스코드 엑셀 파워포인트 날씨 기온 타이머 유튜브 네이버 구글 볼륨')
         segments, _ = self.model.transcribe(wave, **options)
         return ' '.join(s.text.strip() for s in segments if s.no_speech_prob < mode['prob']).strip()
 
@@ -228,6 +228,8 @@ class Assistant:
                 self.timer = None
                 self.timer_deadline = None
                 self.say('타이머를 취소했습니다.')
+            elif kind == 'timer_help':
+                self.say('몇 분으로 설정할까요? 예를 들어 30분 타이머 설정해 줘라고 말씀해 주세요.')
             elif kind == 'timer_invalid':
                 self.say('타이머는 1초부터 24시간까지 설정할 수 있습니다.')
             return
@@ -284,7 +286,7 @@ class Assistant:
             except urllib.error.HTTPError:
                 self.say('인공지능 모델이 준비되지 않았습니다. 03_AI_SETUP 파일을 실행해 주세요.')
             except (OSError, ValueError, KeyError):
-                self.say('로컬 인공지능에 연결하지 못했습니다. Ollama가 실행 중인지 확인해 주세요.')
+                self.say('이 명령을 이해하지 못했습니다. 앱 열기, 날씨, 타이머 등 기본 기능은 바로 사용할 수 있습니다. 일반 질문에 답하려면 별도의 로컬 인공지능이 필요합니다.')
 
     def run(self):
         try:
