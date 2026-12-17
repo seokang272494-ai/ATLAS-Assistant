@@ -20,7 +20,7 @@ from collections import deque
 
 from jarvis_version import VERSION
 import jarvis_updater
-from jarvis_core import NEURAL_VOICES, NEURAL_PACKAGE, wake_command, classify, local_ai, normalize, speech_mode, speech_segment_usable, chrome_voice_intent, correct_app, extra_command, AI_MODELS, selected_ai_model, installed_ai_models, pull_ai_model, PREFERENCE_OPTIONS, PREFERENCE_LABELS, read_preferences, write_preferences, preference_command
+from jarvis_core import NEURAL_VOICES, NEURAL_QUALITY, NEURAL_PACKAGE, wake_command, classify, local_ai, normalize, speech_mode, speech_segment_usable, chrome_voice_intent, correct_app, extra_command, AI_MODELS, selected_ai_model, installed_ai_models, pull_ai_model, PREFERENCE_OPTIONS, PREFERENCE_LABELS, read_preferences, write_preferences, preference_command
 from jarvis_features import CITIES, weather_request, weather, app_request, open_app, launch_app, app_status, installed_apps, blocked, ALIASES, reference_request, reference_lookup, REFERENCE_TOPICS
 
 BASE = Path(__file__).resolve().parent
@@ -78,6 +78,7 @@ class Assistant:
         self.neural_process = None
         self.neural_responses = None
         self.neural_failed = False
+        self.dialogue_turn = False
         self.last_app = None
         self.history = []
         self.history_reset = threading.Event()
@@ -148,7 +149,7 @@ class Assistant:
             threading.Thread(target=reader,daemon=True).start()
             if self.neural_response(45)!='READY': raise OSError('Neural voice initialization failed')
         if self.stop.is_set(): return
-        request=json.dumps({'text':spoken,'voice':c.get('neural_voice','M1'),'rate':c.get('voice_rate','자연스럽게')},ensure_ascii=True)
+        request=json.dumps({'text':spoken,'voice':c.get('neural_voice','M1'),'rate':c.get('voice_rate','자연스럽게'),'quality':c.get('neural_quality','고음질')},ensure_ascii=True)
         self.neural_process.stdin.write(request+'\n')
         self.neural_process.stdin.flush()
         result=json.loads(self.neural_response(35))
@@ -170,7 +171,7 @@ class Assistant:
             if c.get('voice_backend')=='neural' and not self.neural_failed:
                 try:
                     self.speak_neural(spoken,c)
-                    self.emit('voice_backend','Supertonic 3 · 로컬 신경망')
+                    self.emit('voice_backend','Supertonic 3 · '+c.get('neural_quality','고음질')+' · 로컬 신경망')
                     return
                 except Exception:
                     self.close_neural_voice()
@@ -457,6 +458,7 @@ class Assistant:
         return result
 
     def execute(self, text, voice=False):
+        self.dialogue_turn=False
         if voice:
             remainder=wake_command(text)
             if remainder is not None:
@@ -646,6 +648,7 @@ class Assistant:
                     return
                 reply = local_ai(value, model, self.history, read_preferences(PREFERENCES))
                 if not self.stop.is_set() and config().get('ai_enabled', False) and not self.history_reset.is_set():
+                    self.dialogue_turn=True
                     self.say(reply)
                 else:
                     self.history.clear()
@@ -737,16 +740,20 @@ class Assistant:
                     if command:
                         self.emit('heard', command)
                         self.execute(command,voice=True)
-                        # Short, bounded follow-up window; stop immediately on privacy controls.
+                        # Keep a bounded conversation window for general AI answers.
+                        # Only active voice sessions may extend; never listen during TTS.
                         if config().get('followup', True) and chrome_voice_intent(command)!='confirm':
-                            for _ in range(2):
+                            for turn in range(5):
+                                conversational=bool(config().get('conversation_mode',True) and config().get('ai_enabled',False) and self.dialogue_turn)
+                                if turn>=2 and not conversational: break
                                 if (self.paused.is_set() or self.stop.is_set() or self.reset_mic.is_set()
                                         or not self.typed.empty() or classify(command)[0] in ('sleep','pause')
                                         or '업데이트' in normalize(command)
                                         or preference_command(command) is not None):
                                     break
-                                self.emit('state','추가 명령 대기 · 6초')
-                                nxt = self.transcribe(self.capture(timeout=6))
+                                wait=12 if conversational else 6
+                                self.emit('state',f'듣는 중 · 추가 대화 {wait}초' if conversational else '추가 명령 대기 · 6초')
+                                nxt = self.transcribe(self.capture(timeout=wait,ready=True))
                                 if not nxt or self.paused.is_set() or self.stop.is_set() or self.reset_mic.is_set() or not self.typed.empty():
                                     break
                                 command = wake_command(nxt)
@@ -1082,7 +1089,7 @@ class UI:
     def voice_settings(self):
         self.cancel_auto_hide()
         dialog=tk.Toplevel(self.root);dialog.title('ATLAS · 목소리')
-        dialog.transient(self.settings_window if self.settings_visible() else self.root);dialog.grab_set();dialog.geometry('510x430')
+        dialog.transient(self.settings_window if self.settings_visible() else self.root);dialog.grab_set();dialog.geometry('530x500')
         tk.Label(dialog,text='음성 출력 설정',font=('맑은 고딕',14,'bold')).pack(pady=12)
         backend=tk.StringVar(value='신경망 음성' if config().get('voice_backend')=='neural' else 'Windows 기본 음성')
         ttk.Combobox(dialog,textvariable=backend,values=('Windows 기본 음성','신경망 음성'),state='readonly',width=36).pack(pady=5)
@@ -1096,13 +1103,16 @@ class UI:
         ttk.Combobox(dialog,textvariable=nv,values=NEURAL_VOICES,state='readonly').pack(pady=5)
         rate=tk.StringVar(value=config().get('voice_rate','자연스럽게'))
         ttk.Combobox(dialog,textvariable=rate,values=('차분하게','자연스럽게','빠르게'),state='readonly').pack(pady=5)
+        quality=tk.StringVar(value=config().get('neural_quality','고음질'))
+        tk.Label(dialog,text='신경망 합성 품질 (높을수록 연산 시간 증가)').pack()
+        ttk.Combobox(dialog,textvariable=quality,values=tuple(NEURAL_QUALITY),state='readonly').pack(pady=5)
         tk.Button(dialog,text='신경망 음성 준비 (최초 1회)',command=lambda:self.prepare_neural_voice(dialog)).pack(pady=6)
         tk.Label(dialog,text='모델 준비 상태: '+('준비됨' if NEURAL_READY.is_file() else '미준비')+' · 준비 후 다시 설정을 열어 주세요.').pack()
         def save(preview=False):
             use_neural=backend.get()=='신경망 음성'
             if use_neural and not NEURAL_READY.is_file():
                 messagebox.showinfo('ATLAS','신경망 음성을 먼저 준비해 주세요.',parent=dialog);return
-            kwargs={'voice_rate':rate.get(),'voice_backend':'neural' if use_neural else 'windows','neural_voice':nv.get()}
+            kwargs={'voice_rate':rate.get(),'voice_backend':'neural' if use_neural else 'windows','neural_voice':nv.get(),'neural_quality':quality.get()}
             if choices and combo.current()>=0:kwargs['voice_id']=choices[combo.current()][0]
             self.change_setting(**kwargs)
             self.worker.neural_failed=False
@@ -1266,19 +1276,22 @@ class UI:
             return
         dialog = tk.Toplevel(self.root)
         dialog.title('ATLAS · AI 대화 설정')
-        dialog.geometry('500x355')
+        dialog.geometry('550x440')
         dialog.transient(self.settings_window if self.settings_visible() else self.root)
         dialog.grab_set()
         c = config()
         enabled = tk.BooleanVar(value=bool(c.get('ai_enabled', False)))
+        conversation=tk.BooleanVar(value=bool(c.get('conversation_mode',True)))
         model = tk.StringVar(value=selected_ai_model(c.get('ai_model','gemma3:1b')))
         tk.Label(dialog,text='로컬 AI 대화 · 선택 기능',font=('맑은 고딕',14,'bold')).pack(pady=12)
         tk.Label(dialog,text='일반 지식과 학습 질문에 답변합니다. 답변은 틀릴 수 있습니다.\nAI 답변은 컴퓨터 명령으로 실행되지 않습니다.\n최근 대화 맥락은 메모리에만 유지됩니다.',justify='left').pack(pady=5)
         tk.Checkbutton(dialog,text='AI 대화 사용',variable=enabled).pack(pady=5)
         ttk.Combobox(dialog,textvariable=model,values=list(AI_MODELS),state='readonly',width=23).pack(pady=5)
-        tk.Label(dialog,text='1B: 약 806MB / 4B: 약 3.4GB (모델 다운로드 크기)').pack()
+        tk.Label(dialog,text='Gemma 1B: 806MB / 4B: 3.4GB\nQwen 3B: 1.9GB / 7B: 4.7GB (다운로드 용량)').pack()
+        tk.Checkbutton(dialog,text='자연스러운 연속 대화 (최대 5회 추가 질문 · 12초 대기)',variable=conversation).pack(pady=4)
         def save():
-            self.change_setting(ai_enabled=bool(enabled.get()),ai_model=selected_ai_model(model.get()))
+            self.change_setting(ai_enabled=bool(enabled.get()),ai_model=selected_ai_model(model.get()),conversation_mode=bool(conversation.get()),followup=bool(conversation.get()) or bool(self.followup_enabled.get()))
+            if conversation.get(): self.followup_enabled.set(True)
             self.worker.history_reset.set()
         def check():
             save()
@@ -1293,6 +1306,7 @@ class UI:
         tk.Button(row,text='연결 확인',command=check).pack(side='left',padx=4)
         tk.Button(row,text='선택 모델 준비',command=download).pack(side='left',padx=4)
         tk.Button(row,text='설정 저장',command=lambda:(save(),dialog.destroy())).pack(side='left',padx=4)
+        tk.Button(dialog,text='대화 테스트',command=lambda:(save(),dialog.destroy(),self.worker.typed.put('안녕, 어떤 도움을 줄 수 있어?'))).pack(pady=3)
         tk.Button(dialog,text='대화 맥락 지우기',command=lambda:(self.worker.history_reset.set(),self.notice.set('대화 맥락 초기화 요청 완료.'))).pack(pady=4)
 
     def prepare_ai(self, download):
