@@ -378,12 +378,12 @@ class Assistant:
                           if speech_segment_usable(seg.no_speech_prob, seg.avg_logprob, mode)).strip()
         # If the fast wake model decoded the wake word plus an instruction,
         # use the full command model once for the same clip, with no forced wake.
-        if standby and decoder is self.wake_model and wake_command(result):
+        if standby and decoder is self.wake_model and wake_command(result) and not self.stop.is_set() and not self.paused.is_set():
             decoder=self.model
             full=decode(dict(options,beam_size=mode['command_beam']))
             refined=' '.join(seg.text.strip() for seg in full
                 if speech_segment_usable(seg.no_speech_prob,seg.avg_logprob,mode)).strip()
-            if wake_command(refined) is not None:
+            if wake_command(refined):
                 result=refined
         # No redundant retry for "그럼": it will need explicit confirmation
         # regardless of the alternative, so a second pass only adds latency.
@@ -395,7 +395,7 @@ class Assistant:
         done = time.monotonic()
         last = getattr(self,'last_voice',None)
         endpoint = max(0,started-last) if last is not None else 0
-        self.emit('speech_stats', f'{"호출" if standby else "명령"} · 말 끝 대기 {endpoint:.2f}초 / 변환 {done-started:.2f}초 · '+self.last_capture_stats)
+        self.emit('wake_stats' if standby else 'speech_stats', f'{"호출" if standby else "명령"} · 말 끝 대기 {endpoint:.2f}초 / 변환 {done-started:.2f}초 · '+self.last_capture_stats)
         return result
 
     def execute(self, text, voice=False):
@@ -778,7 +778,8 @@ class UI:
         self.meter=ttk.Progressbar(left,maximum=100,style='Atlas.Horizontal.TProgressbar')
         self.meter.pack(fill='x',padx=42,pady=3)
         self.speech_backend=tk.StringVar(value='음성 엔진 준비 중')
-        self.speech_stats=tk.StringVar(value='아직 인식 시간 측정 전')
+        self.speech_stats=tk.StringVar(value='명령: 아직 인식 시간 측정 전')
+        self.wake_stats=tk.StringVar(value='호출: 아직 인식 시간 측정 전')
         controls=tk.Frame(left,bg=panel);controls.pack(pady=(13,16))
         button(controls,'호출',self.manual,primary=True).pack(side='left',padx=3)
         self.pause_button=button(controls,'마이크 끄기',self.toggle_pause);self.pause_button.pack(side='left',padx=3)
@@ -854,6 +855,7 @@ class UI:
         tk.Checkbutton(audio,text='음성과 주변 소음 구별 (로컬 VAD)',variable=self.voice_gate,command=lambda:self.change_setting(voice_gate=bool(self.voice_gate.get())),bg=panel,fg='#e5eff8',selectcolor='#192c42',activebackground=panel,activeforeground=cyan).pack(anchor='w',padx=16,pady=2)
         button(audio,'목소리 설정',self.voice_settings).pack(anchor='w',padx=16,pady=5)
         label(audio,textvariable=self.speech_backend,fg=muted).pack(anchor='w',padx=16,pady=(9,2))
+        label(audio,textvariable=self.wake_stats,fg=muted,wraplength=550).pack(anchor='w',padx=16,pady=2)
         label(audio,textvariable=self.speech_stats,fg=muted,wraplength=550).pack(anchor='w',padx=16,pady=2)
         label(general,'사용 방식',fg=cyan,font=('맑은 고딕',13,'bold')).pack(anchor='w',padx=16,pady=14)
         for text,var,action in (
@@ -1409,6 +1411,7 @@ class UI:
                     self.meter['value']=text
                     self.orb_level=text
                 elif kind=='speech_stats': self.speech_stats.set(text)
+                elif kind=='wake_stats': self.wake_stats.set(text)
                 elif kind=='speech_backend': self.speech_backend.set(text)
                 elif kind=='speech_download_result':
                     self.speech_download_busy=False
