@@ -150,13 +150,17 @@ class Assistant:
             threading.Thread(target=reader,daemon=True).start()
             if self.neural_response(45)!='READY': raise OSError('Neural voice initialization failed')
         if self.stop.is_set(): return
+        synth_started=time.monotonic()
         request=json.dumps({'text':spoken,'voice':c.get('neural_voice','M1'),'rate':c.get('voice_rate','자연스럽게'),'quality':c.get('neural_quality','고음질')},ensure_ascii=True)
         self.neural_process.stdin.write(request+'\n')
         self.neural_process.stdin.flush()
         result=json.loads(self.neural_response(35))
         audio=base64.b64decode(result['wav'],validate=True)
         if len(audio)>24*1024*1024 or not audio.startswith(b'RIFF'):raise ValueError('Invalid neural audio')
-        if not self.stop.is_set():winsound.PlaySound(audio,winsound.SND_MEMORY)
+        if not self.stop.is_set():
+            self.emit('tts_latency',f'음성 합성: {time.monotonic()-synth_started:.2f}초')
+            self.emit('state','말하는 중')
+            winsound.PlaySound(audio,winsound.SND_MEMORY)
 
     def say(self, text):
         self.emit('answer', text)
@@ -171,6 +175,7 @@ class Assistant:
                 spoken=re.sub(pattern,word,spoken,flags=re.I)
             if c.get('voice_backend')=='neural' and not self.neural_failed:
                 try:
+                    self.emit('state','음성 합성 중')
                     self.speak_neural(spoken,c)
                     self.emit('voice_backend','Supertonic 3 · '+c.get('neural_voice','M1')+' · '+c.get('neural_quality','고음질'))
                     return
@@ -180,6 +185,7 @@ class Assistant:
                     logging.exception('Neural voice unavailable; using Windows voice')
                     self.emit('voice_backend','신경망 실패 · Windows 대체 출력')
                     self.emit('notice','신경망 음성 실패: Windows 음성으로 전환했습니다. 목소리 설정에서 재시도할 수 있습니다.')
+                    self.emit('state','말하는 중 · 기본 음성')
             if self.engine is not None and self.korean_voice:
                 if not self.neural_failed:
                     self.emit('voice_backend','Windows · 기본 음성')
@@ -415,7 +421,7 @@ class Assistant:
                        temperature=0.0, without_timestamps=True)
         # Bias only short active commands toward familiar names; never inject
         # a forced wake word into the always-listening standby decoder.
-        if not standby and not confirmation and len(wave) <= 80000:
+        if not standby and not confirmation and not self.conversation_active and len(wave) <= 80000:
             options['hotwords']='크롬 Chrome 구글 크롬 카카오톡 디스코드 롤 발로란트 얼불춤'
         decoder=self.wake_model if standby and self.wake_model is not None else self.model
         def decode(opts):
@@ -637,7 +643,7 @@ class Assistant:
         app = app_request(text)
         if app:
             app = correct_app(app)
-        elif voice and (k in ALIASES or any(k in names for names in ALIASES.values())):
+        elif voice and not self.conversation_active and (k in ALIASES or any(k in names for names in ALIASES.values())):
             app = correct_app(k)
         if app:
             web_alias = {'유튜브':'youtube','youtube':'youtube','구글':'google','google':'google','네이버':'naver','naver':'naver','계산기':'calculator','메모장':'notepad','인터넷':'browser','브라우저':'browser'}
@@ -681,7 +687,9 @@ class Assistant:
                     self.say('선택한 AI 모델이 아직 준비되지 않았어요. AI 대화 설정에서 모델을 준비해 주세요.')
                     self.emit('ai_setup_needed','')
                     return
+                ai_started=time.monotonic()
                 reply = local_ai(value, model, self.history, read_preferences(PREFERENCES))
+                self.emit('ai_latency',f'AI 답변 생성: {time.monotonic()-ai_started:.2f}초 · {model}')
                 if not self.stop.is_set() and config().get('ai_enabled', False) and not self.history_reset.is_set():
                     self.dialogue_turn=True
                     self.say(reply)
@@ -889,6 +897,8 @@ class UI:
         self.meter.pack(fill='x',padx=42,pady=3)
         self.speech_backend=tk.StringVar(value='음성 엔진 준비 중')
         self.voice_backend=tk.StringVar(value='출력 엔진: 아직 재생 전')
+        self.ai_latency=tk.StringVar(value='AI 답변 생성: 아직 측정 전')
+        self.tts_latency=tk.StringVar(value='신경망 음성 합성: 아직 측정 전')
         self.speech_stats=tk.StringVar(value='명령: 아직 인식 시간 측정 전')
         self.wake_stats=tk.StringVar(value='호출: 아직 인식 시간 측정 전')
         controls=tk.Frame(left,bg=panel);controls.pack(pady=(13,16))
@@ -969,6 +979,8 @@ class UI:
         label(audio,textvariable=self.speech_backend,fg=muted).pack(anchor='w',padx=16,pady=(5,2))
         label(audio,textvariable=self.wake_stats,fg=muted,wraplength=550).pack(anchor='w',padx=16,pady=2)
         label(audio,textvariable=self.speech_stats,fg=muted,wraplength=550).pack(anchor='w',padx=16,pady=2)
+        label(diagnostics,textvariable=self.ai_latency,fg=muted,wraplength=550).pack(anchor='w',padx=18,pady=4)
+        label(diagnostics,textvariable=self.tts_latency,fg=muted,wraplength=550).pack(anchor='w',padx=18,pady=2)
         label(general,'사용 방식',fg=cyan,font=('맑은 고딕',13,'bold')).pack(anchor='w',padx=16,pady=14)
         for text,var,action in (
             ('명령 후 자동 숨기기 (10초)',self.auto_hide_enabled,self.save_auto_hide),
@@ -1064,7 +1076,7 @@ class UI:
         state=self.state.get() if hasattr(self,'state') else ''
         paused=self.worker.paused.is_set()
         active=any(t in state for t in ('듣는 중','명령 대기','인식 중'))
-        thinking=any(t in state for t in ('생각','조회','확인 중'))
+        thinking=any(t in state for t in ('생각','조회','확인 중','합성 중'))
         color='#53677d' if paused else '#a78bfa' if thinking else '#66efff' if active else '#37b8e3' if '말하는 중' in state else '#4e91b6'
         phase=getattr(self,'orb_phase',0);level=getattr(self,'orb_level',0)
         scale=max(.25,min(1.35,(min(w,h)-8)/230))
@@ -1596,6 +1608,8 @@ class UI:
                 elif kind=='reference_help': self.reference_help()
                 elif kind=='voice_catalog': self.voice_catalog=text
                 elif kind=='voice_backend': self.voice_backend.set(text)
+                elif kind=='ai_latency': self.ai_latency.set(text)
+                elif kind=='tts_latency': self.tts_latency.set(text)
                 elif kind=='neural_setup_result':
                     self.neural_setup_busy=False
                     self.notice.set('신경망 음성 준비 완료. 목소리 설정에서 선택하세요.' if text else '신경망 음성 준비 실패. neural-setup.log를 확인해 주세요.')
