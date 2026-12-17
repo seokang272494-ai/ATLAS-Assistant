@@ -37,6 +37,39 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(core.VOICE_PRESETS['밝고 경쾌한 여성'],'F2')
         self.assertTrue(set(core.VOICE_PRESETS.values()).issubset(core.NEURAL_VOICES))
 
+    def test_flexible_app_language(self):
+        for phrase,name in (
+            ('혹시 크롬 좀 열어 줄 수 있을까','크롬'),
+            ('그럼 일단 롤 게임을 먼저 켜 주라','롤'),
+            ('지금 발로에 바로 들어가 줘','발로'),
+            ('디스코드 앱을 다시 실행해 줄래요','디스코드'),
+            ('부탁인데 카카오톡을 좀 띄워 주실 수 있나요','카카오톡'),
+            ('켜 줘 크롬','크롬'),
+            ('일단 네이버 사이트에 들어가 줘','네이버'),
+        ):
+            self.assertEqual(features.known_app_request(phrase),name,phrase)
+        for phrase in ('롤 켜지 마','크롬을 여는 방법 알려 줘','크롬 열고 롤 켜 줘','디스코드라고 말해 줘'):
+            self.assertIsNone(features.known_app_request(phrase),phrase)
+
+    def test_flexible_builtin(self):
+        self.assertEqual(core.flexible_builtin('혹시 지금 몇 시인지 알려 줄래'),'지금 몇 시야')
+        self.assertEqual(core.flexible_builtin('오늘 날짜를 좀 알려 줘'),'오늘 날짜 알려 줘')
+        self.assertEqual(core.flexible_builtin('소리를 조금 높여 주라'),'볼륨 올려 줘')
+        self.assertIsNone(core.flexible_builtin('소리 키우지 마'))
+
+    def test_ai_intent_is_bounded(self):
+        phrase='크롬을 화면에서 사용할 수 있게 열어 줘'
+        with patch.object(core,'ollama_open',return_value=io.BytesIO(b'{"message":{"content":"{\\"intent\\":\\"chrome\\"}"}}')) as request:
+            self.assertEqual(core.intent_candidate(phrase,'qwen2.5:3b'),'크롬 열어 줘')
+            self.assertEqual(request.call_args.args[1]['format'],'json')
+        for result in ({'intent':'unknown'}, {'intent':'chrome','cmd':'other'}, ['chrome']):
+            raw=json.dumps({'message':{'content':json.dumps(result)}}).encode()
+            with patch.object(core,'ollama_open',return_value=io.BytesIO(raw)):
+                self.assertIsNone(core.intent_candidate(phrase,'qwen2.5:3b'))
+        with patch.object(core,'ollama_open') as request:
+            self.assertIsNone(core.intent_candidate('크롬 켜지 말아 줘','qwen2.5:3b'))
+            request.assert_not_called()
+
     def test_repeated_wake(self):
         self.assertEqual(core.wake_command('헤이 아틀라스, 아틀라스, 타이머'), '타이머')
         self.assertIsNone(core.wake_command('오늘은 날씨가 좋다'))
