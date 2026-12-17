@@ -5,14 +5,65 @@ import re
 import urllib.request
 import urllib.error
 
-WAKE = re.compile(r'^(?:\s*(?:헤이|hey|저기)[, ]*)?(?:아\s*[틀트]\s*라\s*[스쓰]|애\s*틀\s*라\s*스|아\s*틀\s*라즈|atlas)(?:야|님)?', re.I)
+# Deliberately limited aliases; avoid fuzzy matching ordinary conversation.
+WAKE = re.compile(r'^(?:\s*(?:헤이|hey|저기)[, ]*)?(?:아\s*(?:틀|트|뜰|툴)\s*라\s*(?:스|쓰|즈)|애\s*틀\s*라\s*스|atlas)(?:야|님)?(?=$|[\s,.!?，。！？:~]|[가-힣])', re.I)
 
 def wake_command(text):
     text = text.strip()
     match = WAKE.match(text)
     if not match:
         return None
+    # English names must be separate words, not the start of another English word.
     return re.sub(r'^[\s,.!?，。！？:~]*', '', text[match.end():]).strip()
+
+# Modes tune decoding and pause handling using the installed local speech model.
+SPEECH_MODES = {
+    'fast': {'wake_beam': 2, 'command_beam': 3, 'wake_silence': 5, 'command_silence': 8, 'vad': True, 'prob': .78},
+    'balanced': {'wake_beam': 3, 'command_beam': 5, 'wake_silence': 7, 'command_silence': 13, 'vad': True, 'prob': .80},
+    'precise': {'wake_beam': 5, 'command_beam': 8, 'wake_silence': 9, 'command_silence': 16, 'vad': False, 'prob': .82},
+}
+
+def speech_mode(value):
+    return SPEECH_MODES.get(value, SPEECH_MODES['balanced'])
+
+# Correct only known app-name confusions, and only when parsed as an app target.
+APP_CORRECTIONS = {
+    '크름':'크롬', '크롬므':'크롬', '구글크름':'구글크롬',
+    '카카오톡크':'카카오톡', '카카오톡앱':'카카오톡',
+    '디스코트':'디스코드', '디스코르드':'디스코드',
+    '엑샐':'엑셀', '파워포인뜨':'파워포인트',
+    '유투브':'유튜브', '스포티파이앱':'스포티파이',
+}
+
+def correct_app(name):
+    key = normalize(name)
+    return APP_CORRECTIONS.get(key, key)
+
+def extra_command(text):
+    """Recognize bounded actions; never interpret speech as executable code."""
+    k = normalize(text)
+    if k in ('음소거','음소거해줘','음소거해','음소거해제','음소거풀어줘','음소거해제해줘','소리꺼줘','소리켜줘'):
+        # Windows media key toggles mute, not an absolute set operation.
+        return 'mute_prompt', ''
+    if k in ('볼륨올려줘','볼륨높여줘','소리키워줘','소리좀키워줘','음량올려줘','볼륨업','볼륨올려'):
+        return 'volume', 'up'
+    if k in ('볼륨내려줘','볼륨낮춰줘','소리줄여줘','소리좀줄여줘','음량내려줘','볼륨다운','볼륨내려'):
+        return 'volume', 'down'
+    if k in ('타이머취소','타이머취소해줘','타이머꺼줘','타이머중지'):
+        return 'timer_cancel', ''
+    m = re.fullmatch(r'(?:타이머)?(\d{1,4})(초|분|시간)(?:짜리)?(?:타이머|알람)(?:를|을)?(?:설정해(?:줘|주세요)?|맞춰(?:줘|주세요)?|시작해(?:줘|주세요)?|켜(?:줘|주세요)?|설정)?', k)
+    if m:
+        seconds = int(m[1]) * {'초':1,'분':60,'시간':3600}[m[2]]
+        return ('timer', seconds) if 1 <= seconds <= 86400 else ('timer_invalid', '')
+    # Preserve spaces and the actual query, not a normalized string.
+    raw = text.strip()
+    m = re.fullmatch(r'(구글(?:에서|에)?|네이버(?:에서|에)?|유튜브(?:에서|에)?|유투브(?:에서|에)?)\s+(.+?)\s*(?:을|를)?\s*(?:검색해(?:\s*줘|\s*주세요)?|검색|찾아(?:\s*줘|\s*주세요)?|찾아봐)(?:[.!?])?',raw,re.I)
+    if m:
+        q = m[2].strip()
+        if q and len(q) <= 200:
+            site = 'youtube' if m[1].startswith(('유튜브','유투브')) else 'naver' if m[1].startswith('네이버') else 'google'
+            return 'search', (site,q)
+    return None
 
 def normalize(text):
     return re.sub(r'[^가-힣a-z0-9]', '', text.lower())
@@ -41,6 +92,12 @@ def classify(text, now=None):
         return 'say', '시간과 날짜를 알려 드리고, 계산기, 메모장, 유튜브를 열 수 있습니다. 로컬 인공지능을 연결하면 일반 질문에도 답할 수 있습니다.'
     if key in COMMANDS:
         return COMMANDS[key], ''
+    if key in ('그만듣고대기해','대기해줘','이제그만','대기로돌아가','종료할게'):
+        return 'sleep', ''
+    if key in ('시간좀알려줘','지금시간이뭐야','지금몇시인지알려줘'):
+        return classify('지금 몇 시야', now)
+    if key in ('오늘날짜가뭐야','오늘날짜좀알려줘'):
+        return classify('오늘 날짜', now)
     return 'ai', text
 
 SYSTEM = ('당신은 한국어 음성 비서 아틀라스입니다. 존댓말을 사용하고 3문장 이내로 명료하게 답하세요. '
