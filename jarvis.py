@@ -715,11 +715,12 @@ class UI:
         self.reference_url=''
         self.source_button=button(self.context_actions,'자료 출처',self.open_reference_source)
         self.appbar=tk.Frame(self.context_actions,bg=panel)
-        button(self.appbar,'앱 목록',lambda:self.app_picker([])).pack(side='left')
-        button(self.appbar,'재확인',lambda:self.worker.typed.put('실행 확인')).pack(side='left',padx=4)
-        button(self.appbar,'재실행',lambda:self.worker.typed.put('다시 실행')).pack(side='left')
+        appbuttons=tk.Frame(self.appbar,bg=panel);appbuttons.pack(fill='x')
+        button(appbuttons,'앱 목록',lambda:self.app_picker([])).pack(side='left')
+        button(appbuttons,'재확인',lambda:self.worker.typed.put('실행 확인')).pack(side='left',padx=4)
+        button(appbuttons,'재실행',lambda:self.worker.typed.put('다시 실행')).pack(side='left')
         self.app_indicator=tk.StringVar(value='')
-        label(self.appbar,textvariable=self.app_indicator,fg=cyan,font=('맑은 고딕',9),wraplength=300).pack(side='bottom',anchor='w',pady=3)
+        label(self.appbar,textvariable=self.app_indicator,fg=cyan,font=('맑은 고딕',9),wraplength=300).pack(anchor='w',pady=3)
         self.appbar.pack_forget()
         self.context_actions.pack_forget()
         typedrow=tk.Frame(right,bg=panel);typedrow.pack(fill='x',padx=18,pady=(8,12),side='bottom')
@@ -822,6 +823,7 @@ class UI:
         self.root.deiconify()
         self.settings_window.deiconify()
         self.settings_window.lift()
+        self.settings_window.focus_set()
 
     def close_settings(self):
         self.settings_window.withdraw()
@@ -890,7 +892,7 @@ class UI:
     def voice_settings(self):
         self.cancel_auto_hide()
         dialog=tk.Toplevel(self.root);dialog.title('ATLAS · 목소리')
-        dialog.transient(self.root);dialog.grab_set();dialog.geometry('460x250')
+        dialog.transient(self.settings_window if self.settings_visible() else self.root);dialog.grab_set();dialog.geometry('460x250')
         tk.Label(dialog,text='음성 출력 설정',font=('맑은 고딕',14,'bold')).pack(pady=12)
         choices=list(self.voice_catalog)
         labels=[f'{name} ({i+1})' for i,(_,name) in enumerate(choices)]
@@ -914,7 +916,7 @@ class UI:
         self.cancel_auto_hide()
         self.root.deiconify()
         dialog=tk.Toplevel(self.root);dialog.title('ATLAS · 설치된 앱')
-        dialog.transient(self.root);dialog.geometry('480x420')
+        dialog.transient(self.settings_window if self.settings_visible() else self.root);dialog.geometry('480x420')
         tk.Label(dialog,text='실행할 앱을 선택하세요',font=('맑은 고딕',14,'bold')).pack(pady=10)
         query=tk.StringVar()
         ttk.Entry(dialog,textvariable=query).pack(fill='x',padx=15,pady=4)
@@ -947,7 +949,7 @@ class UI:
             messagebox.showinfo('ATLAS','음성 모델 다운로드 중입니다.',parent=self.root)
             return
         dialog=tk.Toplevel(self.root);dialog.title('ATLAS · 음성 인식 모델')
-        dialog.transient(self.root);dialog.grab_set()
+        dialog.transient(self.settings_window if self.settings_visible() else self.root);dialog.grab_set()
         dialog.geometry('470x290')
         tk.Label(dialog,text='음성 인식 모델 선택',font=('맑은 고딕',14,'bold')).pack(pady=10)
         tk.Label(dialog,text='base: 빠른 처리 / small: 기본 균형 / medium: 더 큰 모델\nmedium은 PC 사양에 따라 느릴 수 있고 추가 다운로드가 필요합니다.\n음성 녹음은 외부로 전송하지 않습니다.',justify='left').pack(pady=8)
@@ -984,7 +986,7 @@ class UI:
         self.root.lift()
         dialog=tk.Toplevel(self.root)
         dialog.title('ATLAS · 기억 관리')
-        dialog.transient(self.root)
+        dialog.transient(self.settings_window if self.settings_visible() else self.root)
         dialog.grab_set()
         dialog.geometry('470x330')
         tk.Label(dialog,text='나의 학습 설정',font=('맑은 고딕',14,'bold')).pack(pady=10)
@@ -1064,7 +1066,7 @@ class UI:
         dialog = tk.Toplevel(self.root)
         dialog.title('ATLAS · AI 대화 설정')
         dialog.geometry('500x355')
-        dialog.transient(self.root)
+        dialog.transient(self.settings_window if self.settings_visible() else self.root)
         dialog.grab_set()
         c = config()
         enabled = tk.BooleanVar(value=bool(c.get('ai_enabled', False)))
@@ -1263,6 +1265,7 @@ class UI:
         self.cancel_auto_hide()
         self.voice_auto_hide = True
         self.root.deiconify(); self.root.lift()
+        if self.settings_visible(): self.settings_window.lift()
 
     def schedule_auto_hide(self):
         if (self.voice_auto_hide and self.auto_hide_enabled.get()
