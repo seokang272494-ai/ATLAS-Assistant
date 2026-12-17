@@ -133,6 +133,11 @@ GAME_NAMES = {
 }
 GAME_ALIASES = {alias: names for names in GAME_NAMES.values() for alias in names}
 ALIASES.update(GAME_ALIASES)
+# Accept the corresponding English display name as well as the Korean alias.
+for names in tuple(ALIASES.values()):
+    for name in names:
+        ALIASES.setdefault(name,names)
+
 
 BLOCK=('powershell','commandprompt','명령프롬프트','registryeditor','레지스트리','terminal','터미널','uninstall','제거','관리자','administrator','task scheduler','작업스케줄러','제어판','controlpanel','windowssecurity','windows보안','설치','installer','setup','제어','systemconfiguration','시스템구성','서비스','services','컴퓨터관리','computer management','taskmanager','작업관리자','settings','설정','remote desktop','원격데스크톱')
 
@@ -237,7 +242,8 @@ KNOWN_EXECUTABLES = {
     '스팀': ('steam.exe',), 'steam': ('steam.exe',),
     '워드': ('WINWORD.EXE',), 'word': ('WINWORD.EXE',),
     '엑셀': ('EXCEL.EXE',), 'excel': ('EXCEL.EXE',),
-    '파워포인트': ('POWERPNT.EXE',), '피피티': ('POWERPNT.EXE',),
+    '파워포인트': ('POWERPNT.EXE',), '피피티': ('POWERPNT.EXE',), 'powerpoint': ('POWERPNT.EXE',), 'microsoftpowerpoint': ('POWERPNT.EXE',),
+    'microsoftword': ('WINWORD.EXE',), 'microsoftexcel': ('EXCEL.EXE',), '마이크로소프트엣지': ('msedge.exe',),
 }
 for aliases,exes in ((GAME_NAMES['leagueoflegends'],('LeagueClient.exe','LeagueClientUx.exe')),
                       (GAME_NAMES['valorant'],('VALORANT.exe','VALORANT-Win64-Shipping.exe')),
