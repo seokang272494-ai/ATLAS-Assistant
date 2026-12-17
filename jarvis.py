@@ -653,8 +653,8 @@ class UI:
         root.bind_all('<ButtonPress>', self.cancel_auto_hide, add='+')
         root.bind_all('<KeyPress>', self.cancel_auto_hide, add='+')
         root.title('ATLAS | Voice Console')
-        root.geometry('980x760')
-        root.minsize(780,650)
+        root.geometry('880x580')
+        root.minsize(740,500)
         root.configure(bg='#080f1c')
         root.protocol('WM_DELETE_WINDOW',self.hide)
         bg='#080f1c'; panel='#111e30'; edge='#233b54'; cyan='#63e6ff'; muted='#94a8be'
@@ -671,24 +671,7 @@ class UI:
         header=tk.Frame(root,bg=bg);header.pack(fill='x',padx=22,pady=(17,10))
         label(header,'A T L A S',bg=bg,fg=cyan,font=('Segoe UI',23,'bold')).pack(side='left')
         label(header,'VOICE CONSOLE   /   '+VERSION,bg=bg,fg=muted,font=('Segoe UI',10)).pack(side='left',padx=16)
-        menu_button=tk.Menubutton(header,text='설정  ▾',bg='#1b2e45',fg='white',activebackground=edge,activeforeground='white',relief='flat',padx=14,pady=8,font=('맑은 고딕',10))
-        menu=tk.Menu(menu_button,tearoff=False,bg=panel,fg='white',activebackground=edge,activeforeground='white')
-        menu.add_checkbutton(label='명령 후 자동 숨기기 (10초)',variable=self.auto_hide_enabled,command=self.save_auto_hide)
-        menu.add_checkbutton(label='연속 명령 듣기 (최대 2회)',variable=self.followup_enabled,command=lambda:self.change_setting(followup=bool(self.followup_enabled.get())))
-        menu.add_checkbutton(label='호출 시 음성 인사',variable=self.spoken_wake,command=lambda:self.change_setting(spoken_wake=bool(self.spoken_wake.get())))
-        menu.add_separator()
-        menu.add_command(label='목소리 설정',command=self.voice_settings)
-        menu.add_command(label='설치된 앱 목록',command=lambda:self.app_picker([]))
-        menu.add_command(label='기억 관리',command=self.memory_manage)
-        menu.add_command(label='온라인 학습 검색 도움말',command=self.reference_help)
-        menu.add_command(label='로그인 시 자동 실행 켜기',command=lambda:self.startup(True))
-        menu.add_command(label='자동 실행 끄기',command=lambda:self.startup(False))
-        menu.add_command(label='업데이트 배포처 설정',command=self.set_update_repo)
-        menu.add_separator()
-        menu.add_command(label='완전 종료',command=self.request_quit)
-        menu_button.config(menu=menu);menu_button.pack(side='right')
-        button(header,'업데이트',lambda:self.check_update(True)).pack(side='right',padx=8)
-
+        button(header,'설정',self.show_settings).pack(side='right')
         body=tk.Frame(root,bg=bg);body.pack(fill='both',expand=True,padx=22,pady=(0,10))
         body.columnconfigure(0,weight=5,minsize=320);body.columnconfigure(1,weight=4,minsize=330);body.rowconfigure(0,weight=1)
         left=tk.Frame(body,bg=panel,highlightbackground=edge,highlightthickness=1)
@@ -697,7 +680,7 @@ class UI:
         right.grid(row=0,column=1,sticky='nsew',padx=(9,0))
         label(left,'01   /   VOICE LINK',fg=muted,font=('Segoe UI',10,'bold')).pack(anchor='w',padx=18,pady=(15,0))
         self.orb=tk.Canvas(left,width=320,height=244,bg=panel,highlightthickness=0)
-        self.orb.pack(pady=(3,0),fill='x')
+        self.orb.pack(pady=(8,0),fill='both',expand=True)
         self.orb.bind('<Configure>',lambda e:self.draw_orb())
         self.state=tk.StringVar(value='시작 중')
         label(left,fg=cyan,font=('맑은 고딕',13,'bold'),textvariable=self.state,wraplength=340).pack(padx=12,pady=(0,8))
@@ -705,13 +688,87 @@ class UI:
         self.meter.pack(fill='x',padx=28,pady=3)
         self.speech_backend=tk.StringVar(value='음성 엔진 준비 중')
         self.speech_stats=tk.StringVar(value='아직 인식 시간 측정 전')
-        label(left,textvariable=self.speech_backend,fg=muted,font=('Segoe UI',10)).pack(pady=(7,0))
-        label(left,textvariable=self.speech_stats,fg=muted,font=('맑은 고딕',9),wraplength=330).pack(pady=3)
         controls=tk.Frame(left,bg=panel);controls.pack(pady=10)
         button(controls,'직접 호출',self.manual,primary=True).pack(side='left',padx=4)
         self.pause_button=button(controls,'마이크 끄기',self.toggle_pause);self.pause_button.pack(side='left',padx=4)
         button(controls,'숨기기',self.hide).pack(side='left',padx=4)
-        settings=tk.Frame(left,bg=panel);settings.pack(fill='x',padx=18,pady=(4,12))
+        label(right,'02   /   COMMAND & RESPONSE',fg=muted,font=('Segoe UI',10,'bold')).pack(anchor='w',padx=18,pady=(15,12))
+        self.heard=tk.StringVar(value='아틀라스라고 불러 보세요.')
+        self.answer=tk.StringVar(value='음성 또는 텍스트로 명령할 수 있습니다.')
+        for title,var,height in [('YOU  /  인식한 말',self.heard,3),('ATLAS  /  응답',self.answer,6)]:
+            label(right,title,fg=cyan if title.startswith('ATLAS') else muted,font=('Segoe UI',10,'bold')).pack(anchor='w',padx=18,pady=(5,3))
+            card=tk.Frame(right,bg='#17273b')
+            card.pack(fill='both' if height==6 else 'x',expand=(height==6),padx=18,pady=(0,8))
+            box=tk.Text(card,height=height,wrap='word',bg='#17273b',fg='#e5eff8',font=('맑은 고딕',11),padx=12,pady=8,relief='flat',bd=0)
+            bar=ttk.Scrollbar(card,orient='vertical',command=box.yview)
+            box.configure(yscrollcommand=bar.set)
+            bar.pack(side='right',fill='y')
+            box.pack(side='left',fill='both',expand=True)
+            def refresh_text(*args,widget=box,value=var):
+                widget.configure(state='normal')
+                widget.delete('1.0','end')
+                widget.insert('1.0',value.get())
+                widget.configure(state='disabled')
+            var.trace_add('write',refresh_text)
+            refresh_text()
+        self.context_actions=tk.Frame(right,bg=panel)
+        self.reference_url=''
+        self.source_button=button(self.context_actions,'자료 출처',self.open_reference_source)
+        self.appbar=tk.Frame(self.context_actions,bg=panel)
+        button(self.appbar,'앱 목록',lambda:self.app_picker([])).pack(side='left')
+        button(self.appbar,'재확인',lambda:self.worker.typed.put('실행 확인')).pack(side='left',padx=4)
+        button(self.appbar,'재실행',lambda:self.worker.typed.put('다시 실행')).pack(side='left')
+        self.app_indicator=tk.StringVar(value='')
+        label(self.appbar,textvariable=self.app_indicator,fg=cyan,font=('맑은 고딕',9),wraplength=300).pack(side='bottom',anchor='w',pady=3)
+        self.appbar.pack_forget()
+        self.context_actions.pack_forget()
+        typedrow=tk.Frame(right,bg=panel);typedrow.pack(fill='x',padx=18,pady=(8,12),side='bottom')
+        self.typedrow=typedrow
+        self.input=tk.Entry(typedrow,font=('맑은 고딕',11),bg='#192c42',fg='white',insertbackground=cyan,relief='flat',bd=6)
+        self.input.pack(side='left',fill='x',expand=True)
+        self.input.bind('<Return>',lambda e:self.send_text())
+        button(typedrow,'전송',self.send_text,primary=True).pack(side='left',padx=(8,0))
+        self.notice=tk.StringVar(value='LOCAL MODE  ·  음성은 PC에서 처리됩니다. 온라인 요청에 필요한 검색어 또는 도시 좌표만 외부로 전송됩니다.')
+        label(root,textvariable=self.notice,bg=bg,fg=muted,font=('맑은 고딕',9),wraplength=820,justify='left').pack(fill='x',padx=22,pady=(0,12))
+        self.build_settings(label,button)
+        self.orb_level=0
+        self.orb_phase=0
+        self.orb_tick()
+        self.make_tray()
+        threading.Thread(target=self.worker.run,daemon=True).start()
+        root.after(100,self.poll)
+        root.after(3000,lambda:self.check_update(False))
+        if '--minimized' in sys.argv or '--hidden' in sys.argv:
+            root.iconify()
+
+    def build_settings(self,label,button):
+        bg,panel,edge,cyan,muted=self.theme
+        win=tk.Toplevel(self.root)
+        win.withdraw()
+        self.settings_window=win
+        win.title('ATLAS | Control Center')
+        win.geometry('660x540')
+        win.minsize(600,500)
+        win.configure(bg=bg)
+        win.transient(self.root)
+        win.protocol('WM_DELETE_WINDOW',self.close_settings)
+        title=tk.Frame(win,bg=bg);title.pack(fill='x',padx=18,pady=14)
+        label(title,'CONTROL CENTER',bg=bg,fg=cyan,font=('Segoe UI',18,'bold')).pack(side='left')
+        label(title,'설정 · '+VERSION,bg=bg,fg=muted).pack(side='right')
+        style=ttk.Style(win)
+        style.configure('Atlas.TNotebook',background=bg,borderwidth=0)
+        style.configure('Atlas.TNotebook.Tab',background='#192c42',foreground='#b9cadd',padding=(15,10),font=('맑은 고딕',10))
+        style.map('Atlas.TNotebook.Tab',background=[('selected',panel)],foreground=[('selected',cyan)])
+        tabs=ttk.Notebook(win,style='Atlas.TNotebook')
+        tabs.pack(fill='both',expand=True,padx=18,pady=(0,10))
+        audio=tk.Frame(tabs,bg=panel)
+        general=tk.Frame(tabs,bg=panel)
+        tools=tk.Frame(tabs,bg=panel)
+        system=tk.Frame(tabs,bg=panel)
+        for page,title_text in ((audio,'음성'),(general,'일반'),(tools,'기능'),(system,'시스템')):
+            tabs.add(page,text=title_text)
+        label(audio,'음성 인식 및 출력',fg=cyan,font=('맑은 고딕',13,'bold')).pack(anchor='w',padx=16,pady=(14,4))
+        settings=tk.Frame(audio,bg=panel);settings.pack(fill='x',padx=16,pady=(8,12))
         settings.columnconfigure(1,weight=1)
         label(settings,'마이크').grid(row=0,column=0,sticky='w',pady=4)
         self.mic=ttk.Combobox(settings,state='readonly',width=20,style='Atlas.TCombobox')
@@ -736,57 +793,56 @@ class UI:
         self.accel.current(1 if config().get('speech_acceleration')=='auto' else 0)
         self.accel.bind('<<ComboboxSelected>>',self.acceleration_selected)
         button(settings,'음성 모델',self.speech_model_settings).grid(row=3,column=2)
-        label(right,'02   /   COMMAND & RESPONSE',fg=muted,font=('Segoe UI',10,'bold')).pack(anchor='w',padx=18,pady=(15,12))
-        self.heard=tk.StringVar(value='아틀라스라고 불러 보세요.')
-        self.answer=tk.StringVar(value='음성 또는 텍스트로 명령할 수 있습니다.')
-        for title,var,height in [('YOU  /  인식한 말',self.heard,3),('ATLAS  /  응답',self.answer,8)]:
-            label(right,title,fg=cyan if title.startswith('ATLAS') else muted,font=('Segoe UI',10,'bold')).pack(anchor='w',padx=18,pady=(5,3))
-            card=tk.Frame(right,bg='#17273b')
-            card.pack(fill='both' if height==8 else 'x',expand=(height==8),padx=18,pady=(0,8))
-            box=tk.Text(card,height=height,wrap='word',bg='#17273b',fg='#e5eff8',font=('맑은 고딕',11),padx=12,pady=8,relief='flat',bd=0)
-            bar=ttk.Scrollbar(card,orient='vertical',command=box.yview)
-            box.configure(yscrollcommand=bar.set)
-            bar.pack(side='right',fill='y')
-            box.pack(side='left',fill='both',expand=True)
-            def refresh_text(*args,widget=box,value=var):
-                widget.configure(state='normal')
-                widget.delete('1.0','end')
-                widget.insert('1.0',value.get())
-                widget.configure(state='disabled')
-            var.trace_add('write',refresh_text)
-            refresh_text()
-        actions=tk.Frame(right,bg=panel);actions.pack(fill='x',padx=18,pady=8)
-        button(actions,'AI 대화 설정',self.ai_settings).pack(side='left')
-        self.reference_url=''
-        self.source_button=button(actions,'자료 출처',self.open_reference_source,state='disabled')
-        self.source_button.pack(side='left',padx=6)
-        appbar=tk.Frame(right,bg=panel);appbar.pack(fill='x',padx=18,pady=3)
-        button(appbar,'앱 목록',lambda:self.app_picker([])).pack(side='left')
-        button(appbar,'재확인',lambda:self.worker.typed.put('실행 확인')).pack(side='left',padx=4)
-        button(appbar,'재실행',lambda:self.worker.typed.put('다시 실행')).pack(side='left')
-        self.app_indicator=tk.StringVar(value='APP LINK  /  대기')
-        label(right,textvariable=self.app_indicator,fg=cyan,font=('맑은 고딕',9),wraplength=350).pack(anchor='w',padx=18,pady=3)
-        location=tk.Frame(right,bg=panel);location.pack(anchor='w',padx=18,pady=4)
-        label(location,'날씨 도시').pack(side='left',padx=(0,8))
-        self.city=ttk.Combobox(location,state='readonly',values=sorted(CITIES),width=11,style='Atlas.TCombobox')
+        button(audio,'목소리 설정',self.voice_settings).pack(anchor='w',padx=16,pady=5)
+        label(audio,textvariable=self.speech_backend,fg=muted).pack(anchor='w',padx=16,pady=(9,2))
+        label(audio,textvariable=self.speech_stats,fg=muted,wraplength=550).pack(anchor='w',padx=16,pady=2)
+        label(general,'사용 방식',fg=cyan,font=('맑은 고딕',13,'bold')).pack(anchor='w',padx=16,pady=14)
+        for text,var,action in (
+            ('명령 후 자동 숨기기 (10초)',self.auto_hide_enabled,self.save_auto_hide),
+            ('연속 명령 듣기 (최대 2회)',self.followup_enabled,lambda:self.change_setting(followup=bool(self.followup_enabled.get()))),
+            ('호출 시 음성 인사',self.spoken_wake,lambda:self.change_setting(spoken_wake=bool(self.spoken_wake.get())))):
+            tk.Checkbutton(general,text=text,variable=var,command=action,bg=panel,fg='#e5eff8',selectcolor='#192c42',activebackground=panel,activeforeground=cyan,font=('맑은 고딕',11)).pack(anchor='w',padx=16,pady=7)
+        cityrow=tk.Frame(general,bg=panel);cityrow.pack(anchor='w',padx=16,pady=12)
+        label(cityrow,'날씨 도시').pack(side='left',padx=(0,8))
+        self.city=ttk.Combobox(cityrow,state='readonly',values=sorted(CITIES),width=16,style='Atlas.TCombobox')
         self.city.pack(side='left');self.city.set(config().get('city','부산'))
         self.city.bind('<<ComboboxSelected>>',lambda e:self.change_setting(city=self.city.get()))
-        typedrow=tk.Frame(right,bg=panel);typedrow.pack(fill='x',padx=18,pady=(8,12),side='bottom')
-        self.input=tk.Entry(typedrow,font=('맑은 고딕',11),bg='#192c42',fg='white',insertbackground=cyan,relief='flat',bd=6)
-        self.input.pack(side='left',fill='x',expand=True)
-        self.input.bind('<Return>',lambda e:self.send_text())
-        button(typedrow,'전송',self.send_text,primary=True).pack(side='left',padx=(8,0))
-        self.notice=tk.StringVar(value='LOCAL MODE  ·  음성은 PC에서 처리됩니다. 온라인 요청에 필요한 검색어 또는 도시 좌표만 외부로 전송됩니다.')
-        label(root,textvariable=self.notice,bg=bg,fg=muted,font=('맑은 고딕',9),wraplength=820,justify='left').pack(fill='x',padx=22,pady=(0,12))
-        self.orb_level=0
-        self.orb_phase=0
-        self.orb_tick()
-        self.make_tray()
-        threading.Thread(target=self.worker.run,daemon=True).start()
-        root.after(100,self.poll)
-        root.after(3000,lambda:self.check_update(False))
-        if '--minimized' in sys.argv or '--hidden' in sys.argv:
-            root.iconify()
+        label(tools,'AI 및 앱 관리',fg=cyan,font=('맑은 고딕',13,'bold')).pack(anchor='w',padx=16,pady=14)
+        for text,action in (('AI 대화 설정',self.ai_settings),('기억 관리',self.memory_manage),('설치된 앱 목록',lambda:self.app_picker([])),('온라인 학습 검색 도움말',self.reference_help)):
+            button(tools,text,action).pack(fill='x',padx=16,pady=5)
+        label(system,'업데이트 및 실행',fg=cyan,font=('맑은 고딕',13,'bold')).pack(anchor='w',padx=16,pady=14)
+        for text,action in (('업데이트 확인',lambda:self.check_update(True)),('업데이트 배포처 설정',self.set_update_repo),('로그인 시 자동 실행 켜기',lambda:self.startup(True)),('자동 실행 끄기',lambda:self.startup(False)),('완전 종료',self.request_quit)):
+            button(system,text,action).pack(fill='x',padx=16,pady=4)
+        footer=tk.Frame(win,bg=bg);footer.pack(fill='x',padx=18,pady=(0,12))
+        button(footer,'닫기',self.close_settings,primary=True).pack(side='right')
+        label(footer,textvariable=self.notice,bg=bg,fg=muted,wraplength=460,justify='left',font=('맑은 고딕',9)).pack(side='left',fill='x',expand=True,padx=(0,8))
+
+    def show_settings(self):
+        self.cancel_auto_hide()
+        self.root.deiconify()
+        self.settings_window.deiconify()
+        self.settings_window.lift()
+
+    def close_settings(self):
+        self.settings_window.withdraw()
+
+    def settings_visible(self):
+        return hasattr(self,'settings_window') and self.settings_window.state()=='normal'
+
+    def show_context_actions(self):
+        has_source=bool(self.reference_url)
+        has_app=bool(self.app_indicator.get())
+        if has_source or has_app:
+            if not self.context_actions.winfo_manager():
+                self.context_actions.pack(fill='x',padx=18,pady=4,before=self.typedrow)
+        else:
+            self.context_actions.pack_forget()
+        if has_source:
+            if not self.source_button.winfo_manager(): self.source_button.pack(side='top',anchor='w',pady=2)
+        else: self.source_button.pack_forget()
+        if has_app:
+            if not self.appbar.winfo_manager(): self.appbar.pack(side='top',fill='x',pady=2)
+        else: self.appbar.pack_forget()
 
     def draw_orb(self):
         if not hasattr(self,'orb'): return
@@ -1162,6 +1218,7 @@ class UI:
             d.arc((16,16,48,48),0,300,fill='#75e3ff',width=4)
             d.ellipse((27,27,37,37),fill='#ffffff')
             menu=pystray.Menu(pystray.MenuItem('창 열기',lambda *a:self.events.put(('show','')),default=True),
+                              pystray.MenuItem('설정',lambda *a:self.events.put(('settings',''))),
                               pystray.MenuItem('마이크 켜기 / 끄기',lambda *a:self.events.put(('toggle',''))),
                               pystray.MenuItem('완전 종료',lambda *a:self.events.put(('quit',''))))
             self.tray=pystray.Icon('ATLAS',im,'ATLAS · 음성 비서',menu)
@@ -1209,7 +1266,7 @@ class UI:
 
     def schedule_auto_hide(self):
         if (self.voice_auto_hide and self.auto_hide_enabled.get()
-                and not self.worker.paused.is_set() and not self.update_busy):
+                and not self.worker.paused.is_set() and not self.update_busy and not self.settings_visible()):
             if self.hide_timer is not None:
                 self.root.after_cancel(self.hide_timer)
             self.hide_timer = self.root.after(10000, self.hide_after_voice)
@@ -1217,7 +1274,7 @@ class UI:
     def hide_after_voice(self):
         self.hide_timer = None
         if (self.voice_auto_hide and self.auto_hide_enabled.get()
-                and not self.worker.paused.is_set() and not self.update_busy):
+                and not self.worker.paused.is_set() and not self.update_busy and not self.settings_visible()):
             self.hide()
 
     def save_auto_hide(self):
@@ -1226,6 +1283,7 @@ class UI:
 
     def hide(self):
         self.cancel_auto_hide()
+        self.close_settings()
         self.root.iconify()
 
     def request_quit(self):
@@ -1261,17 +1319,22 @@ class UI:
                         self.change_setting(speech_model=model)
                         self.notice.set(model+' 모델 준비 완료. 완전 종료 후 다시 실행하면 적용됩니다.')
                     else: self.notice.set('음성 모델 다운로드 실패. 인터넷과 저장 공간을 확인하세요.')
-                elif kind in ('heard','wake_heard'): self.heard.set(text)
+                elif kind in ('heard','wake_heard'):
+                    self.heard.set(text)
+                    if kind=='heard':
+                        self.app_indicator.set('')
+                        self.show_context_actions()
                 elif kind=='answer': self.answer.set(text[:650])
                 elif kind=='notice': self.notice.set(text)
                 elif kind=='reference_source':
                     self.reference_url=text
-                    self.source_button.config(state='normal' if text else 'disabled')
+                    self.show_context_actions()
                 elif kind=='reference_help': self.reference_help()
                 elif kind=='voice_catalog': self.voice_catalog=text
                 elif kind=='app_result':
                     status,name=text
                     self.app_indicator.set('APP LINK  /  '+name+' · '+{'running':'프로세스 확인','requested':'실행 요청','missing':'찾지 못함','failed':'실패','blocked':'제한','unverified':'미확인'}.get(status,status))
+                    self.show_context_actions()
                 elif kind in ('app_picker','app_suggestions'): self.app_picker(text)
                 elif kind=='app_list_loaded':
                     dialog,listing,names=text
@@ -1306,6 +1369,7 @@ class UI:
                 elif kind=='voice_done': self.schedule_auto_hide()
                 elif kind=='show': self.cancel_auto_hide();self.root.deiconify();self.root.lift()
                 elif kind=='trayfailed': self.cancel_auto_hide();self.tray=None;self.root.deiconify()
+                elif kind=='settings': self.show_settings()
                 elif kind=='toggle': self.toggle_pause()
                 elif kind=='quit':
                     self.request_quit()
