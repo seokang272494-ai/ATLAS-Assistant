@@ -79,6 +79,10 @@ class Assistant:
         self.speech_device = 'cpu'
         self.speech_model_name = None
         self.noise_estimate = {}
+        self.vad_model = None
+        self.wake_model = None
+        self.wake_model_name = None
+        self.last_capture_stats = ''
         self.timer = None
         self.timer_deadline = None
         self.np = self.sd = None
@@ -152,7 +156,7 @@ class Assistant:
         else:
             self.say(f'{name} 실행 요청에 실패했습니다. 다시 실행해 달라고 말하면 재시도하겠습니다.')
 
-    def capture(self, timeout=None, standby=False):
+    def capture(self, timeout=None, standby=False, ready=False):
         """Record one phrase using local energy gating; release mic before inference/TTS."""
         sd, np = self.sd, self.np
         audio = queue.Queue(maxsize=40)
@@ -182,7 +186,13 @@ class Assistant:
         floor = {1:100, 2:55, 3:30}.get(sensitivity,65)
         multiplier = {1:3.0, 2:2.2, 3:1.6}.get(sensitivity,2.2)
         start = time.monotonic()
+        vad_audio = deque(maxlen=6)
+        vad_tick=0
+        vad_prob=None
+        voice_gate=bool(c.get('voice_gate',True)) and self.vad_model is not None
+        ready_tone=False
         def callback(indata, frame_count, timing, status):
+            if ready_tone: return
             try:
                 audio.put_nowait(bytes(indata))
             except queue.Full:
@@ -190,6 +200,18 @@ class Assistant:
         with sd.RawInputStream(device=index, samplerate=rate, blocksize=block, channels=1,
                                dtype='int16', callback=callback):
             self._mic_error_shown = False
+            if ready:
+                # The microphone is already open when the ready tone sounds.
+                self.emit('state','듣는 중 · 지금 말씀해 주세요')
+                try:
+                    import winsound
+                    ready_tone=True
+                    winsound.Beep(880,55)
+                except Exception:
+                    pass
+                finally:
+                    ready_tone=False
+                start=time.monotonic()
             while not self.stop.is_set() and not self.paused.is_set():
                 if (self.timer_deadline is not None and time.monotonic() >= self.timer_deadline) or not self.typed.empty() or self.reset_mic.is_set() or (standby and self.manual.is_set()):
                     return None
@@ -207,7 +229,28 @@ class Assistant:
                 # Hysteresis: quiet syllables within an utterance should not
                 # end it prematurely. Calibrate only from non-speech samples.
                 active = rms >= (threshold * .65 if frames else threshold)
-                if not frames:
+                if voice_gate:
+                    # Local Silero speech probability over a short rolling window.
+                    # Retain energy-only behavior on unsupported library versions.
+                    vad_audio.append(samples/32768.0)
+                    vad_tick+=1
+                    if vad_tick%2==0 and len(vad_audio)>=3:
+                        try:
+                            clip=np.concatenate(tuple(vad_audio)).astype(np.float32)
+                            if rate!=16000:
+                                clip=np.interp(np.arange(round(len(clip)*16000/rate))*rate/16000,np.arange(len(clip)),clip).astype(np.float32)
+                            clip=np.pad(clip,(0,(-len(clip))%512))
+                            probs=np.asarray(self.vad_model(clip)).reshape(-1)
+                            if len(probs): vad_prob=float(np.max(probs[-6:]))
+                        except Exception:
+                            logging.exception('Local voice gate unavailable; using energy detector')
+                            self.vad_model=None;voice_gate=False;vad_prob=None
+                    if vad_prob is not None:
+                        if frames:
+                            active=(active and vad_prob>=.12) or (rms>=floor*.5 and vad_prob>=.55)
+                        else:
+                            active=(active and vad_prob>=.20) or (rms>=floor*.5 and vad_prob>=.65)
+                if not frames and not active:
                     ambient.append(rms)
                     if len(ambient) >= 6:
                         baseline = float(np.percentile(list(ambient),20))
@@ -229,7 +272,7 @@ class Assistant:
                     if active:
                         voiced += 1
                         last_voice = time.monotonic()
-                    if silence >= (mode['wake_silence'] if standby else mode['command_silence']) or len(frames) >= (100 if standby else 180):
+                    if silence >= (mode['wake_silence'] if standby else mode['command_silence']) or len(frames) >= (80 if standby else 180):
                         if voiced < 2:
                             frames.clear(); pre.clear(); silence = 0; voiced = 0; last_voice = None
                             continue
@@ -251,6 +294,7 @@ class Assistant:
             peak = float(np.max(np.abs(wave)))
             if .005 <= peak < .35:
                 wave *= min(3.0, .35 / peak)
+        self.last_capture_stats=f'녹음 {len(wave)/16000:.2f}초 · {rate}Hz · '+('음성 감지' if voice_gate else '신호 감지')
         return wave
 
     def load_speech_model(self, allow_gpu=False):
@@ -296,7 +340,7 @@ class Assistant:
                 logging.exception('CPU speech model %s unavailable',name)
         raise RuntimeError('No local speech model available')
 
-    def transcribe(self, wave, standby=False):
+    def transcribe(self, wave, standby=False, confirmation=False):
         if wave is None:
             return ''
         mode = speech_mode(config().get('speech_mode', 'balanced'))
@@ -309,38 +353,49 @@ class Assistant:
                        temperature=0.0, without_timestamps=True)
         # Bias only short active commands toward familiar names; never inject
         # a forced wake word into the always-listening standby decoder.
-        if not standby and len(wave) <= 80000:
+        if not standby and not confirmation and len(wave) <= 80000:
             options['hotwords']='크롬 Chrome 구글 크롬 카카오톡 디스코드 롤 발로란트 얼불춤'
+        decoder=self.wake_model if standby and self.wake_model is not None else self.model
         def decode(opts):
-            segments, _ = self.model.transcribe(wave, **opts)
+            segments, _ = decoder.transcribe(wave, **opts)
             return list(segments)
         try:
             segments = decode(options)
         except Exception:
-            if self.speech_device != 'cuda':
+            if decoder is self.wake_model:
+                self.wake_model=None
+                decoder=self.model
+                segments=decode(options)
+            elif self.speech_device != 'cuda':
                 raise
-            logging.exception('GPU decode failed; falling back to CPU')
-            self.load_speech_model(allow_gpu=False)
-            segments = decode(options)
+            else:
+                logging.exception('GPU decode failed; falling back to CPU')
+                self.load_speech_model(allow_gpu=False)
+                decoder=self.model
+                segments=decode(options)
+
         result = ' '.join(seg.text.strip() for seg in segments
                           if speech_segment_usable(seg.no_speech_prob, seg.avg_logprob, mode)).strip()
-        # One bounded retry for a real command only; no repeated wake decoding.
-        ambiguous=chrome_voice_intent(result)=='confirm'
-        if (not result or ambiguous) and not standby and len(wave) >= 4800 and not self.stop.is_set() and not self.paused.is_set():
+        # If the fast wake model decoded the wake word plus an instruction,
+        # use the full command model once for the same clip, with no forced wake.
+        if standby and decoder is self.wake_model and wake_command(result):
+            decoder=self.model
+            full=decode(dict(options,beam_size=mode['command_beam']))
+            refined=' '.join(seg.text.strip() for seg in full
+                if speech_segment_usable(seg.no_speech_prob,seg.avg_logprob,mode)).strip()
+            if wake_command(refined) is not None:
+                result=refined
+        # No redundant retry for "그럼": it will need explicit confirmation
+        # regardless of the alternative, so a second pass only adds latency.
+        if not result and not standby and not confirmation and mode['command_beam']<5 and len(wave)>=4800 and not self.stop.is_set() and not self.paused.is_set():
             if any(seg.no_speech_prob < .65 for seg in segments):
-                retry = dict(options,beam_size=5,vad_filter=False,hotwords='크롬 Chrome 구글 크롬' if ambiguous else options.get('hotwords'))
-                alternate = decode(retry)
-                candidate = ' '.join(seg.text.strip() for seg in alternate
-                                  if speech_segment_usable(seg.no_speech_prob, seg.avg_logprob, mode)).strip()
-                # Do not turn an ambiguous word into an automatic app launch.
-                if not result and candidate:
-                    result=candidate
-                elif ambiguous and chrome_voice_intent(candidate)=='open':
-                    self.emit('notice','크롬과 비슷한 발음이 감지되었습니다. 명령 확인을 사용합니다.')
+                alternate=decode(dict(options,beam_size=5,vad_filter=False))
+                result=' '.join(seg.text.strip() for seg in alternate
+                    if speech_segment_usable(seg.no_speech_prob,seg.avg_logprob,mode)).strip()
         done = time.monotonic()
         last = getattr(self,'last_voice',None)
         endpoint = max(0,started-last) if last is not None else 0
-        self.emit('speech_stats', f'마지막 인식: 말 끝 대기 {endpoint:.2f}초 / 변환 {done-started:.2f}초')
+        self.emit('speech_stats', f'{"호출" if standby else "명령"} · 말 끝 대기 {endpoint:.2f}초 / 변환 {done-started:.2f}초 · '+self.last_capture_stats)
         return result
 
     def execute(self, text, voice=False):
@@ -355,7 +410,7 @@ class Assistant:
                 self.say('크롬을 열까요? 네 또는 아니요라고 말씀해 주세요.')
                 if self.stop.is_set() or self.paused.is_set() or self.reset_mic.is_set() or not self.typed.empty():return
                 self.emit('state','듣는 중 · 실행 확인')
-                reply=self.transcribe(self.capture(timeout=5))
+                reply=self.transcribe(self.capture(timeout=5,ready=True),confirmation=True)
                 if self.stop.is_set() or self.paused.is_set() or self.reset_mic.is_set() or not self.typed.empty():return
                 if normalize(reply) in ('네','예','응','맞아','맞아요','열어줘','크롬열어줘'):
                     self.request_app('크롬')
@@ -543,6 +598,22 @@ class Assistant:
             self.np, self.sd = np, sd
             self.whisper_factory = WhisperModel
             self.load_speech_model(allow_gpu=config().get('speech_acceleration','cpu') == 'auto')
+            try:
+                from faster_whisper.vad import get_vad_model
+                self.vad_model=get_vad_model()
+                probe=self.np.asarray(self.vad_model(self.np.zeros(4096,dtype=self.np.float32)))
+                if not probe.size: self.vad_model=None
+            except Exception:
+                self.vad_model=None
+                logging.warning('Voice gate unavailable; using energy detector')
+            if config().get('fast_wake',False) and self.speech_device=='cpu' and self.speech_model_name!='base':
+                try:
+                    self.wake_model=self.whisper_factory('base',device='cpu',compute_type='int8',
+                        download_root=str(BASE/'models'),local_files_only=True,cpu_threads=max(1,min(4,(os.cpu_count() or 2)//2)))
+                    self.wake_model_name='base'
+                except Exception:
+                    self.emit('notice','고속 호출 모델 base가 준비되지 않아 기존 모델을 사용합니다.')
+            self.emit('speech_backend',f'Whisper {self.speech_model_name} · {self.speech_device.upper()}'+(' / 호출 base' if self.wake_model else '')+(' / 음성 감지 지원' if self.vad_model else ' / 신호 감지'))
             self.init_voice()
             logging.info('Speech model ready; listening')
             while not self.stop.is_set():
@@ -589,11 +660,6 @@ class Assistant:
                     voice_session = True
                     self.emit('voice_show', '')
                     self.emit('state', '호출 성공 · 명령 대기')
-                    try:
-                        import winsound
-                        winsound.Beep(880, 70)
-                    except Exception:
-                        pass
                     if not command:
                         self.emit('answer','말씀해 주세요. (알림음 후 명령)')
                         if config().get('spoken_wake',False):
@@ -601,7 +667,7 @@ class Assistant:
                         if self.paused.is_set() or self.stop.is_set():
                             continue
                         self.emit('state','듣는 중 · 지금 말씀해 주세요')
-                        command = self.transcribe(self.capture(timeout=12))
+                        command = self.transcribe(self.capture(timeout=8,ready=True))
                         if self.reset_mic.is_set() or not self.typed.empty(): continue
                     if self.paused.is_set() or self.stop.is_set():
                         continue
@@ -631,7 +697,7 @@ class Assistant:
                         self.say('잘 듣지 못했어요. 다시 한번 말씀해 주세요.')
                         if not self.paused.is_set() and not self.stop.is_set() and not self.reset_mic.is_set() and self.typed.empty():
                             self.emit('state','듣는 중 · 다시 말씀해 주세요')
-                            retry_command=self.transcribe(self.capture(timeout=6))
+                            retry_command=self.transcribe(self.capture(timeout=6,ready=True))
                             if retry_command and not self.paused.is_set() and not self.stop.is_set() and not self.reset_mic.is_set() and self.typed.empty():
                                 repeated=wake_command(retry_command)
                                 retry_command=retry_command if repeated is None else repeated
@@ -782,6 +848,10 @@ class UI:
         self.accel.current(1 if config().get('speech_acceleration')=='auto' else 0)
         self.accel.bind('<<ComboboxSelected>>',self.acceleration_selected)
         button(settings,'음성 모델',self.speech_model_settings).grid(row=3,column=2)
+        self.fast_wake=tk.BooleanVar(value=bool(config().get('fast_wake',False)))
+        self.voice_gate=tk.BooleanVar(value=bool(config().get('voice_gate',True)))
+        tk.Checkbutton(audio,text='고속 호출 모델 (CPU, base 필요 · 재시작 적용)',variable=self.fast_wake,command=lambda:self.change_setting(fast_wake=bool(self.fast_wake.get())),bg=panel,fg='#e5eff8',selectcolor='#192c42',activebackground=panel,activeforeground=cyan).pack(anchor='w',padx=16,pady=2)
+        tk.Checkbutton(audio,text='음성과 주변 소음 구별 (로컬 VAD)',variable=self.voice_gate,command=lambda:self.change_setting(voice_gate=bool(self.voice_gate.get())),bg=panel,fg='#e5eff8',selectcolor='#192c42',activebackground=panel,activeforeground=cyan).pack(anchor='w',padx=16,pady=2)
         button(audio,'목소리 설정',self.voice_settings).pack(anchor='w',padx=16,pady=5)
         label(audio,textvariable=self.speech_backend,fg=muted).pack(anchor='w',padx=16,pady=(9,2))
         label(audio,textvariable=self.speech_stats,fg=muted,wraplength=550).pack(anchor='w',padx=16,pady=2)
@@ -1218,7 +1288,7 @@ class UI:
     def change_setting(self, **kwargs):
         try:
             save_config(**kwargs)
-            if any(k in kwargs for k in ('mic_device','sensitivity','speech_mode')): self.worker.reset_mic.set()
+            if any(k in kwargs for k in ('mic_device','sensitivity','speech_mode','voice_gate')): self.worker.reset_mic.set()
         except Exception: self.notice.set('설정을 저장하지 못했습니다.')
 
     def refresh_mics(self):
