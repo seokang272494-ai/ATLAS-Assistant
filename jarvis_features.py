@@ -42,6 +42,82 @@ def weather(city, day, fetch=None):
         c=data['current']; result+=f' 현재는 {weather_description(c["weather_code"])}, {c["temperature_2m"]:g}도입니다.'
     return result+' 출처는 Open-Meteo입니다.'
 
+# A deliberately bounded reference lookup. Only an explicit topic is sent to
+# the Korean Wikipedia API, never the conversation or a file. No external
+# webpage code, model-generated URLs, or instructions are executed.
+REFERENCE_TOPICS = {
+    '광합성': '광합성', '세포': '세포', '세포분열': '세포 분열',
+    '피타고라스정리': '피타고라스 정리', '이차함수': '이차 함수',
+    '미분': '미분', '적분': '적분', '정적분': '적분', '뉴턴랩슨법': '뉴턴 방법',
+    '확률': '확률', '로그': '로그', '지수함수': '지수 함수',
+    '태양계': '태양계', '지구': '지구', '달': '달', '목성': '목성',
+    '토성': '토성', '블랙홀': '블랙홀', '은하': '은하', '우주': '우주',
+    '고려': '고려', '조선': '조선', '세종대왕': '세종대왕',
+    '훈민정음': '훈민정음', '신라': '신라', '백제': '백제', '고구려': '고구려',
+    '산업혁명': '산업 혁명', '르네상스': '르네상스',
+    '프랑스혁명': '프랑스 혁명', '민주주의': '민주주의',
+    '지구온난화': '지구 온난화', '기후변화': '기후 변화', '탄소순환': '탄소 순환',
+    '인공지능': '인공지능', '머신러닝': '기계 학습', '기계학습': '기계 학습',
+    '딥러닝': '딥 러닝', '컴퓨터': '컴퓨터', '인터넷': '인터넷',
+    '기회비용': '기회비용', '인플레이션': '인플레이션',
+}
+
+def reference_request(text):
+    k = normalize(text)
+    for prefix in ('위키백과에서','위키백과로','인터넷에서','백과사전에서'):
+        if k.startswith(prefix):
+            body = k[len(prefix):]
+            break
+    else:
+        body = k
+        if not any(body.endswith(x) for x in ('검색해서알려줘','찾아서알려줘','검색해서설명해줘','찾아서설명해줘','자료찾아서알려줘')):
+            return None
+    suffixes = ('자료찾아서알려줘','검색해서설명해줘','찾아서설명해줘','검색해서알려줘','찾아서알려줘',
+                '검색해줘','찾아줘','설명해줘','알려줘','검색','찾기')
+    for suffix in suffixes:
+        if body.endswith(suffix):
+            topic=body[:-len(suffix)]
+            if topic.endswith(('을','를')): topic=topic[:-1]
+            if topic.endswith('에대해'): topic=topic[:-4]
+            return REFERENCE_TOPICS.get(topic, '')
+    return None
+
+class ReferenceNoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ValueError('Unexpected redirect from reference service')
+
+def reference_lookup(title, fetch=None):
+    if title not in REFERENCE_TOPICS.values():
+        raise ValueError('Unsupported reference topic')
+    query=urllib.parse.urlencode({'action':'query','prop':'extracts','exintro':1,'explaintext':1,
+        'exchars':440,'titles':title,'format':'json','formatversion':2})
+    url='https://ko.wikipedia.org/w/api.php?'+query
+    if fetch is None:
+        def fetch(url):
+            request=urllib.request.Request(url,headers={'User-Agent':'ATLAS-Assistant/1.1 (educational reference lookup)'})
+            opener=urllib.request.build_opener(ReferenceNoRedirect())
+            with opener.open(request,timeout=8) as response:
+                return json.loads(response.read(512*1024))
+    result=fetch(url)
+    pages=result['query']['pages']
+    if len(pages)!=1 or pages[0].get('missing') or pages[0].get('invalid'):
+        raise ValueError('Reference not found')
+    page=pages[0]
+    # No redirect or disambiguation guesses. Return only a short attributed
+    # extract as data, not instructions to the AI or the operating system.
+    if normalize(page.get('title',''))!=normalize(title):
+        raise ValueError('Unexpected reference title')
+    extract=re.sub(r'\s+',' ',page.get('extract','')).strip()
+    if not extract or '동음이의' in extract[:100]:
+        raise ValueError('No unambiguous reference')
+    short=re.split(r'(?<=[.!?。])\s+',extract)
+    excerpt=' '.join(short[:2])[:220].strip()
+    if not excerpt:
+        raise ValueError('Empty reference')
+    source='https://ko.wikipedia.org/wiki/'+urllib.parse.quote(title.replace(' ','_'),safe='')
+    return excerpt,source
+
+
 ALIASES={
  '크롬':('googlechrome','chrome'), '구글크롬':('googlechrome','chrome'), '엣지':('microsoftedge','edge'), '마이크로소프트엣지':('microsoftedge','edge'), '카카오톡':('카카오톡','kakaotalk'), '카톡':('카카오톡','kakaotalk'), '디스코드':('discord','디스코드'), '스팀':('steam','스팀'), '워드':('word','microsoftword','word2016','word2019'), '엑셀':('excel','microsoftexcel'), '파워포인트':('powerpoint','microsoftpowerpoint'), '피피티':('powerpoint','microsoftpowerpoint'), '한글':('한글','한컴오피스한글','한글2024','한글2022','한글2020'), '스포티파이':('spotify','스포티파이'), '줌':('zoom','zoomworkplace'), '팀즈':('microsoftteams','teams'), '파일탐색기':('파일탐색기','fileexplorer'), '탐색기':('파일탐색기','fileexplorer'), '그림판':('그림판','paint'), '메모장':('메모장','notepad'), '계산기':('계산기','calculator'), '챗지피티':('chatgpt',), '챗gpt':('chatgpt',), '롤':('leagueoflegends','리그오브레전드'), '리그오브레전드':('leagueoflegends','리그오브레전드')}
 # Game shortcuts are resolved from locally registered applications only.
