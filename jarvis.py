@@ -18,7 +18,7 @@ from collections import deque
 
 from jarvis_version import VERSION
 import jarvis_updater
-from jarvis_core import wake_command, classify, local_ai, normalize, speech_mode, correct_app, extra_command
+from jarvis_core import wake_command, classify, local_ai, normalize, speech_mode, correct_app, extra_command, AI_MODELS, selected_ai_model, installed_ai_models, pull_ai_model
 from jarvis_features import CITIES, weather_request, weather, app_request, open_app
 
 BASE = Path(__file__).resolve().parent
@@ -70,6 +70,7 @@ class Assistant:
         self.engine = None
         self.korean_voice = False
         self.history = []
+        self.history_reset = threading.Event()
         self.model = None
         self.timer = None
         self.timer_deadline = None
@@ -197,6 +198,13 @@ class Assistant:
 
     def execute(self, text):
         k = normalize(text)
+        if self.history_reset.is_set():
+            self.history.clear()
+            self.history_reset.clear()
+        if k in ('대화기억지워줘','대화기록지워줘','대화초기화','대화초기화해줘'):
+            self.history.clear()
+            self.say('이번 실행의 대화 맥락을 초기화했습니다.')
+            return
         extra = extra_command(text)
         if extra is not None:
             kind, value = extra
@@ -278,15 +286,23 @@ class Assistant:
             except OSError:
                 self.say('프로그램을 실행하지 못했습니다.')
         else:
+            c = config()
+            if not c.get('ai_enabled', False):
+                self.say('기본 명령으로 처리하지 못했습니다. 학습과 일반 질문은 화면의 AI 대화 설정에서 활성화할 수 있습니다.')
+                return
+            model = selected_ai_model(c.get('ai_model', 'gemma3:1b'))
             self.emit('state', '생각하는 중')
             try:
-                reply = local_ai(value, config().get('ai_model','gemma3:4b'), self.history)
-                if not self.stop.is_set():
+                if model not in installed_ai_models():
+                    self.say('선택한 AI 모델이 없습니다. 화면의 AI 대화 설정에서 모델을 준비해 주세요.')
+                    return
+                reply = local_ai(value, model, self.history)
+                if not self.stop.is_set() and config().get('ai_enabled', False) and not self.history_reset.is_set():
                     self.say(reply)
-            except urllib.error.HTTPError:
-                self.say('인공지능 모델이 준비되지 않았습니다. 03_AI_SETUP 파일을 실행해 주세요.')
-            except (OSError, ValueError, KeyError):
-                self.say('이 명령을 이해하지 못했습니다. 앱 열기, 날씨, 타이머 등 기본 기능은 바로 사용할 수 있습니다. 일반 질문에 답하려면 별도의 로컬 인공지능이 필요합니다.')
+                else:
+                    self.history.clear()
+            except (OSError, ValueError, KeyError, TypeError):
+                self.say('AI 연결 또는 응답에 실패했습니다. AI 대화 설정에서 연결을 확인해 주세요. 기본 기능은 계속 사용할 수 있습니다.')
 
     def run(self):
         try:
@@ -416,6 +432,7 @@ class UI:
         self.tray = None
         self.closed = False
         self.update_busy = False
+        self.ai_busy = False
         self.hide_timer = None
         self.voice_auto_hide = False
         self.auto_hide_enabled = tk.BooleanVar(value=bool(config().get('auto_hide', True)))
@@ -423,7 +440,7 @@ class UI:
         root.bind_all('<ButtonPress>', self.cancel_auto_hide, add='+')
         root.bind_all('<KeyPress>', self.cancel_auto_hide, add='+')
         root.title('ATLAS // 개인 음성 비서')
-        root.geometry('600x790')
+        root.geometry('620x850')
         root.minsize(560, 735)
         root.configure(bg='#0b1524')
         root.protocol('WM_DELETE_WINDOW', self.hide)
@@ -453,6 +470,7 @@ class UI:
         row3=tk.Frame(root,bg='#0b1524');row3.pack(pady=4)
         tk.Button(row3,text='업데이트 확인',command=lambda:self.check_update(True)).pack(side='left',padx=4)
         tk.Button(row3,text='업데이트 배포처 설정',command=self.set_update_repo).pack(side='left',padx=4)
+        tk.Button(row3,text='AI 대화 설정',command=self.ai_settings).pack(side='left',padx=4)
         self.notice=tk.StringVar(value='음성은 PC 내부에서 처리됩니다. 날씨 요청 시 도시 좌표만 외부 날씨 서비스로 전송됩니다.')
         settings=tk.Frame(root,bg='#0b1524'); settings.pack(fill='x',padx=24,pady=5)
         tk.Label(settings,text='마이크',bg='#0b1524',fg='white').grid(row=0,column=0,sticky='w')
@@ -489,6 +507,70 @@ class UI:
         root.after(3000,lambda:self.check_update(False))
         if '--minimized' in sys.argv or '--hidden' in sys.argv:
             root.iconify()
+
+    def ai_settings(self):
+        self.cancel_auto_hide()
+        if self.ai_busy:
+            messagebox.showinfo('ATLAS','AI 모델 준비 작업이 진행 중입니다.',parent=self.root)
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title('ATLAS · AI 대화 설정')
+        dialog.geometry('500x355')
+        dialog.transient(self.root)
+        dialog.grab_set()
+        c = config()
+        enabled = tk.BooleanVar(value=bool(c.get('ai_enabled', False)))
+        model = tk.StringVar(value=selected_ai_model(c.get('ai_model','gemma3:1b')))
+        tk.Label(dialog,text='로컬 AI 대화 · 선택 기능',font=('맑은 고딕',14,'bold')).pack(pady=12)
+        tk.Label(dialog,text='일반 지식과 학습 질문에 답변합니다. 답변은 틀릴 수 있습니다.\nAI 답변은 컴퓨터 명령으로 실행되지 않습니다.\n최근 대화 맥락은 메모리에만 유지됩니다.',justify='left').pack(pady=5)
+        tk.Checkbutton(dialog,text='AI 대화 사용',variable=enabled).pack(pady=5)
+        ttk.Combobox(dialog,textvariable=model,values=list(AI_MODELS),state='readonly',width=23).pack(pady=5)
+        tk.Label(dialog,text='1B: 약 806MB / 4B: 약 3.4GB (모델 다운로드 크기)').pack()
+        def save():
+            self.change_setting(ai_enabled=bool(enabled.get()),ai_model=selected_ai_model(model.get()))
+            self.worker.history_reset.set()
+        def check():
+            save()
+            dialog.destroy()
+            self.prepare_ai(False)
+        def download():
+            save()
+            dialog.destroy()
+            self.prepare_ai(True)
+        tk.Button(dialog,text='Ollama 공식 설치 페이지 열기',command=lambda:webbrowser.open('https://ollama.com/download/windows')).pack(pady=4)
+        row=tk.Frame(dialog);row.pack(pady=4)
+        tk.Button(row,text='연결 확인',command=check).pack(side='left',padx=4)
+        tk.Button(row,text='선택 모델 준비',command=download).pack(side='left',padx=4)
+        tk.Button(row,text='설정 저장',command=lambda:(save(),dialog.destroy())).pack(side='left',padx=4)
+        tk.Button(dialog,text='대화 맥락 지우기',command=lambda:(self.worker.history_reset.set(),self.notice.set('대화 맥락 초기화 요청 완료.'))).pack(pady=4)
+
+    def prepare_ai(self, download):
+        if self.ai_busy:
+            return
+        model = selected_ai_model(config().get('ai_model','gemma3:1b'))
+        if download and not messagebox.askyesno('AI 모델 다운로드',f'{model} ({AI_MODELS[model]}) 모델을 Ollama로 다운로드할까요? 인터넷과 저장 공간이 필요합니다.',parent=self.root):
+            return
+        self.ai_busy = True
+        self.notice.set('Ollama 연결 확인 중…')
+        def task():
+            try:
+                models = installed_ai_models()
+            except (OSError, ValueError, KeyError, TypeError):
+                self.events.put(('ai_result','Ollama에 연결되지 않습니다. 공식 페이지에서 설치하고 실행한 뒤 다시 연결 확인을 눌러 주세요.'))
+                return
+            try:
+                if model in models:
+                    result = model+' 준비 완료. AI 대화 사용을 켜면 질문할 수 있습니다.'
+                elif download:
+                    ok = pull_ai_model(model,lambda msg:self.events.put(('ai_progress',msg)),self.worker.stop)
+                    result = model+' 준비 완료. AI 대화 사용을 켜 주세요.' if ok else '모델 준비가 완료되지 않았습니다.'
+                else:
+                    result = 'Ollama 연결 성공. 선택 모델이 없습니다. 선택 모델 준비를 눌러 주세요.'
+                self.events.put(('ai_result',result))
+            except Exception:
+                logging.exception('AI setup failed')
+                self.events.put(('ai_result','모델 다운로드에 실패했습니다. 인터넷 연결, 저장 공간, Ollama 상태를 확인하세요.'))
+        threading.Thread(target=task,daemon=True).start()
 
     def set_update_repo(self):
         self.cancel_auto_hide()
@@ -674,6 +756,9 @@ class UI:
                 elif kind in ('heard','wake_heard'): self.heard.set(text)
                 elif kind=='answer': self.answer.set(text[:650])
                 elif kind=='notice': self.notice.set(text)
+                elif kind=='ai_progress': self.notice.set(text)
+                elif kind=='ai_result':
+                    self.ai_busy=False; self.notice.set(text)
                 elif kind=='timer_done':
                     self.root.deiconify();self.root.lift();self.notice.set('타이머가 종료되었습니다.')
                     self.root.bell()
