@@ -201,11 +201,11 @@ def preference_context(data):
     if p.get('examples')=='예시 없이': parts.append('요청이 없다면 예시는 생략하세요.')
     return ' '.join(parts)
 
-SYSTEM = ('당신은 한국어 음성 비서 아틀라스입니다. 존댓말을 사용하고 3문장 이내로 명료하게 답하세요. '
+SYSTEM = ('당신은 한국어 음성 비서 아틀라스입니다. 친절하고 자연스러운 한국어 존댓말로 대화하세요. 보통 1~3문장으로 핵심부터 말하고, 자세한 설명을 요청하면 조금 더 설명하세요. 앞선 대화의 주제와 사용자의 후속 질문을 연결하세요. 음성으로 읽기 좋은 문장을 사용하고 마크다운 표, 불필요한 인사, 같은 표현의 반복은 피하세요. 자신을 사람이나 친구 관계의 대체물로 표현하지 마세요. '
           '모르는 내용은 모른다고 하세요. 인터넷과 파일에 접근할 수 없으며 컴퓨터 작업을 수행했다고 주장하지 마세요. '
           '학습과 일상 지식 질문에 답하세요. 청소년에게 안전하고 연령에 적절한 정보만 제공하세요. 위험한 행동, 자해, 무기, 약물, 도박, 성적 콘텐츠에 대한 실행 또는 접근 방법을 안내하지 말고 안전한 대안을 제시하세요. 사용자에게 비밀이나 개인정보를 요구하지 마세요.')
 
-AI_MODELS = {'gemma3:1b': '약 806MB', 'gemma3:4b': '약 3.4GB'}
+AI_MODELS = {'gemma3:1b': '약 806MB', 'gemma3:4b': '약 3.4GB', 'qwen2.5:3b': '약 1.9GB', 'qwen2.5:7b': '약 4.7GB'}
 
 def selected_ai_model(value):
     return value if value in AI_MODELS else 'gemma3:1b'
@@ -252,15 +252,15 @@ def local_ai(text, model, history, preferences=None):
         raise ValueError('Unsupported model')
     context=preference_context(preferences)
     system=SYSTEM + (' 사용자 선택 설정: '+context if context else '')
-    messages = [{'role':'system','content':system}] + history[-8:] + [{'role':'user','content':text}]
+    messages = [{'role':'system','content':system}] + history[-12:] + [{'role':'user','content':text}]
     payload = {'model':model,'messages':messages,'stream':False,
-               'options':{'num_predict':240,'num_ctx':2048,'temperature':0.4}}
+               'keep_alive':'5m','options':{'num_predict':180,'num_ctx':4096,'temperature':0.55}}
     with ollama_open('/api/chat', payload, timeout=90) as resp:
         answer = json.load(resp)['message']['content'].strip()
     if not answer:
         raise ValueError('Empty AI answer')
     history.extend([{'role':'user','content':text},{'role':'assistant','content':answer}])
-    del history[:-8]
+    del history[:-12]
     return answer
 
 
@@ -273,7 +273,9 @@ NEURAL_PACKAGE = 'supertonic==1.3.1'
 def neural_voice_options(voice,rate):
     return (voice if voice in NEURAL_VOICES else 'M1', NEURAL_SPEEDS.get(rate,1.05))
 
-def neural_synthesize(tts, text, voice='M1', rate='자연스럽게'):
+NEURAL_QUALITY = {'빠른 응답':6,'균형':8,'고음질':12}
+
+def neural_synthesize(tts, text, voice='M1', rate='자연스럽게', quality='고음질'):
     import numpy as np
     import io
     import wave
@@ -281,7 +283,7 @@ def neural_synthesize(tts, text, voice='M1', rate='자연스럽게'):
     text=text.strip()[:650]
     if not text: raise ValueError('Empty utterance')
     samples,_=tts.synthesize(text,voice_style=tts.get_voice_style(voice_name=voice),
-                            lang='ko',total_steps=6,speed=speed,silence_duration=.22)
+                            lang='ko',total_steps=NEURAL_QUALITY.get(quality,12),speed=speed,silence_duration=.30)
     samples=np.asarray(samples,dtype=np.float32).squeeze()
     sr=int(tts.sample_rate)
     if samples.ndim!=1 or not 8000<=sr<=96000 or not 0<len(samples)<=sr*120 or not np.all(np.isfinite(samples)):
@@ -310,7 +312,7 @@ def neural_worker(prepare=False):
             if len(line)>8192: raise ValueError('Input too long')
             data=json.loads(line)
             with contextlib.redirect_stdout(sys.stderr):
-                audio=neural_synthesize(engine,data['text'],data.get('voice'),data.get('rate'))
+                audio=neural_synthesize(engine,data['text'],data.get('voice'),data.get('rate'),data.get('quality'))
             result={'wav':base64.b64encode(audio).decode('ascii')}
         except Exception:
             result={'error':'Synthesis failed'}
