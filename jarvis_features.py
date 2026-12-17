@@ -48,7 +48,8 @@ BLOCK=('powershell','commandprompt','명령프롬프트','registryeditor','레�
 
 def app_request(text):
     k=normalize(text)
-    m=re.fullmatch(r'(.+?)(?:앱|프로그램)?(?:을|를)?(?:실행시켜(?:줘|주세요)?|실행해(?:줘|주세요)?|실행|열어(?:줘|주세요|봐)?|켜(?:줘|주세요|봐)?|시작해(?:줘|주세요)?|띄워(?:줘|주세요)?)',k)
+    # Match the action at the end, with polite fillers only next to it.
+    m=re.fullmatch(r'(.+?)(?:앱|프로그램)?(?:을|를)?(?:좀|조금|한번)?(?:실행시켜(?:줘|주세요)?|실행해(?:줘|주세요|봐)?|실행|열어(?:줘|주세요|봐|줄래)?|켜(?:줘|주세요|봐|줄래)?|시작해(?:줘|주세요)?|띄워(?:줘|주세요)?|틀어(?:줘|주세요)?|실행해줄래)',k)
     if m: return m[1]
     m=re.fullmatch(r'(?:앱|프로그램)(.+?)(?:실행|열기|켜기)',k)
     return m[1] if m else None
