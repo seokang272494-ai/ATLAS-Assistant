@@ -1,0 +1,641 @@
+import ctypes
+import json
+import logging
+import os
+from pathlib import Path
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+from tkinter import messagebox, ttk, simpledialog
+import urllib.error
+import webbrowser
+from collections import deque
+
+from jarvis_version import VERSION
+import jarvis_updater
+from jarvis_core import wake_command, classify, local_ai, normalize
+from jarvis_features import CITIES, weather_request, weather, app_request, open_app
+
+BASE = Path(__file__).resolve().parent
+CONFIG = BASE / 'settings.json'
+logging.basicConfig(filename=BASE / 'jarvis-error.log', encoding='utf-8', level=logging.INFO,
+                    format='%(asctime)s %(levelname)s %(message)s')
+
+
+def config():
+    try:
+        return json.loads(CONFIG.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_config(**kwargs):
+    c = config(); c.update(kwargs)
+    tmp = CONFIG.with_suffix('.tmp')
+    tmp.write_text(json.dumps(c, ensure_ascii=False, indent=2), encoding='utf-8')
+    tmp.replace(CONFIG)
+
+
+def set_startup(enable):
+    # A visible, user-removable shortcut, no registry edits or admin access.
+    import win32com.client
+    folder = Path(os.environ['APPDATA']) / 'Microsoft/Windows/Start Menu/Programs/Startup'
+    link = folder / 'ATLAS Voice Assistant.lnk'
+    if not enable:
+        link.unlink(missing_ok=True)
+        return
+    folder.mkdir(parents=True, exist_ok=True)
+    shell = win32com.client.Dispatch('WScript.Shell')
+    shortcut = shell.CreateShortcut(str(link))
+    shortcut.TargetPath = str(Path(sys.executable).with_name('pythonw.exe'))
+    shortcut.Arguments = f'"{BASE / "jarvis.py"}" --minimized'
+    shortcut.WorkingDirectory = str(BASE)
+    shortcut.Description = 'ATLAS local voice assistant'
+    shortcut.Save()
+
+
+class Assistant:
+    def __init__(self, events):
+        self.events = events
+        self.stop = threading.Event()
+        self.paused = threading.Event()
+        self.manual = threading.Event()
+        self.typed = queue.Queue()
+        self.reset_mic = threading.Event()
+        self.engine = None
+        self.korean_voice = False
+        self.history = []
+        self.model = None
+        self.np = self.sd = None
+
+    def emit(self, kind, text):
+        self.events.put((kind, text))
+
+    def init_voice(self):
+        try:
+            import pyttsx3
+            self.engine = pyttsx3.init('sapi5')
+            for voice in self.engine.getProperty('voices'):
+                meta = (str(voice.id) + str(voice.name) + str(voice.languages)).lower()
+                if any(x in meta for x in ('korean', 'heami', 'ko-kr', 'ko_kr', '한국어', '0412')):
+                    self.engine.setProperty('voice', voice.id)
+                    self.korean_voice = True
+                    break
+            self.engine.setProperty('rate', 170)
+        except Exception:
+            logging.exception('TTS initialization failed')
+        if not self.korean_voice:
+            self.emit('notice', '한국어 음성 없음: 호출 시 알림음, 답변은 화면에 표시됩니다. Windows 한국어 음성을 설치한 뒤 재시작하세요.')
+
+    def say(self, text):
+        self.emit('answer', text)
+        self.emit('state', '말하는 중')
+        if self.stop.is_set():
+            return
+        try:
+            if self.engine is not None and self.korean_voice:
+                spoken = re.sub(r'[*#`_]', '', text)[:650]
+                self.engine.say(spoken)
+                self.engine.runAndWait()
+            else:
+                import winsound
+                winsound.MessageBeep()
+        except Exception:
+            logging.exception('TTS playback failed')
+            self.emit('notice', '음성 출력 오류: 화면에서 답변을 확인하세요.')
+
+    def capture(self, timeout=None, standby=False):
+        """Record one phrase using local energy gating; release mic before inference/TTS."""
+        sd, np = self.sd, self.np
+        audio = queue.Queue(maxsize=40)
+        c = config()
+        index = c.get('mic_device')
+        try:
+            device = sd.query_devices(index, kind='input')
+        except Exception:
+            index = None
+            device = sd.query_devices(kind='input')
+        rate = 16000
+        try:
+            sd.check_input_settings(device=index, channels=1, dtype='int16', samplerate=rate)
+        except Exception:
+            rate = int(device['default_samplerate'])
+        block = int(rate * .1)
+        pre = deque(maxlen=9)
+        frames = []
+        silence = 0
+        noise = 25.0
+        voiced = 0
+        sensitivity = float(c.get('sensitivity', 3))
+        floor = {1:100, 2:55, 3:30}.get(sensitivity,65)
+        multiplier = {1:3.0, 2:2.2, 3:1.6}.get(sensitivity,2.2)
+        start = time.monotonic()
+        def callback(indata, frame_count, timing, status):
+            try:
+                audio.put_nowait(bytes(indata))
+            except queue.Full:
+                pass
+        with sd.RawInputStream(device=index, samplerate=rate, blocksize=block, channels=1,
+                               dtype='int16', callback=callback):
+            self._mic_error_shown = False
+            while not self.stop.is_set() and not self.paused.is_set():
+                if not self.typed.empty() or self.reset_mic.is_set() or (standby and self.manual.is_set()):
+                    return None
+                if timeout is not None and time.monotonic() - start > timeout and not frames:
+                    return None
+                try:
+                    raw = audio.get(timeout=.2)
+                except queue.Empty:
+                    continue
+                samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32)
+                rms = float(np.sqrt(np.mean(samples * samples)))
+                self.emit('level', min(100, round(rms / 20)))
+                threshold = max(floor, noise * multiplier)
+                active = rms >= threshold
+                if not frames:
+                    if active:
+                        frames.extend(pre)
+                        frames.append(raw)
+                        voiced = 1
+                    else:
+                        pre.append(raw)
+                        noise = noise * .95 + rms * .05
+                else:
+                    frames.append(raw)
+                    silence = 0 if active else silence + 1
+                    if active: voiced += 1
+                    if silence >= (6 if standby else 10) or len(frames) >= (100 if standby else 180):
+                        if voiced < 2:
+                            frames.clear(); pre.clear(); silence = 0; voiced = 0
+                            continue
+                        break
+        if not frames or self.stop.is_set() or self.paused.is_set() or (standby and self.manual.is_set()):
+            return None
+        wave = np.frombuffer(b''.join(frames), dtype=np.int16).astype(np.float32) / 32768.0
+        if rate != 16000:
+            wave = np.interp(np.arange(round(len(wave) * 16000 / rate)) * rate / 16000,
+                             np.arange(len(wave)), wave).astype(np.float32)
+        return wave
+
+    def transcribe(self, wave, standby=False):
+        if wave is None:
+            return ''
+        segments, _ = self.model.transcribe(wave, language='ko', beam_size=3 if standby else 5,
+                                             condition_on_previous_text=False,
+                                             vad_filter=not standby, temperature=0.0,
+                                             hotwords='아틀라스, 헤이 아틀라스, Atlas' if standby else '카카오톡 크롬 디스코드 엑셀 파워포인트 날씨 기온')
+        return ' '.join(s.text.strip() for s in segments if s.no_speech_prob < .85).strip()
+
+    def execute(self, text):
+        k = normalize(text)
+        if k in ('업데이트','업데이트해줘','업데이트확인','업데이트확인해줘','최신버전확인','새버전확인해줘','아틀라스업데이트해줘'):
+            self.say('업데이트를 확인하겠습니다. 설치 전 화면에서 확인해 주세요.')
+            self.emit('update_check', '')
+            return
+        req = weather_request(text, config().get('city','부산'))
+        if req is not None:
+            self.emit('state','날씨 조회 중')
+            try: self.say(weather(*req))
+            except (OSError, ValueError, KeyError, TypeError, IndexError):
+                self.say('날씨 정보를 불러오지 못했습니다. 인터넷 연결을 확인하고 다시 요청해 주세요.')
+            return
+        if k in ('뭘할수있어','무엇을할수있어','도움말','기능알려줘','기능'):
+            self.say('날씨와 날짜, 시간을 안내하고, 시작 메뉴에 등록된 앱을 이름으로 실행할 수 있습니다. 예를 들어 카카오톡 열어 줘, 내일 날씨 알려 줘라고 말해 보세요.')
+            return
+        action, value = classify(text)
+        app = app_request(text)
+        if app:
+            web_alias = {'유튜브':'youtube','youtube':'youtube','구글':'google','google':'google','네이버':'naver','naver':'naver','계산기':'calculator','메모장':'notepad','인터넷':'browser','브라우저':'browser'}
+            if app in web_alias: action = web_alias[app]
+        if app and action not in ('youtube','google','naver','calculator','notepad','sleep','pause') and app not in ('인터넷','브라우저'):
+            try: self.say(open_app(app))
+            except (OSError, ValueError): self.say('앱 실행에 실패했습니다.')
+            return
+        if action == 'say':
+            self.say(value)
+        elif action == 'sleep':
+            self.say('다시 대기하겠습니다.')
+        elif action == 'pause':
+            self.paused.set()
+            self.say('마이크를 일시 정지했습니다. 화면에서 다시 켤 수 있습니다.')
+        elif action in ('youtube', 'google', 'naver', 'browser'):
+            url = {'youtube':'https://www.youtube.com/', 'google':'https://www.google.com/',
+                   'naver':'https://www.naver.com/', 'browser':'https://www.google.com/'}[action]
+            result = webbrowser.open(url)
+            self.say('브라우저에 열기 요청을 보냈습니다.' if result else '브라우저를 열지 못했습니다.')
+        elif action in ('calculator','notepad'):
+            exe = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32' / ('calc.exe' if action == 'calculator' else 'notepad.exe')
+            try:
+                subprocess.Popen([str(exe)], shell=False)
+                self.say('프로그램을 실행했습니다.')
+            except OSError:
+                self.say('프로그램을 실행하지 못했습니다.')
+        else:
+            self.emit('state', '생각하는 중')
+            try:
+                reply = local_ai(value, config().get('ai_model','gemma3:4b'), self.history)
+                if not self.stop.is_set():
+                    self.say(reply)
+            except urllib.error.HTTPError:
+                self.say('인공지능 모델이 준비되지 않았습니다. 03_AI_SETUP 파일을 실행해 주세요.')
+            except (OSError, ValueError, KeyError):
+                self.say('로컬 인공지능에 연결하지 못했습니다. Ollama가 실행 중인지 확인해 주세요.')
+
+    def run(self):
+        try:
+            self.emit('state', '음성 모델 준비 중')
+            import numpy as np
+            import sounddevice as sd
+            from faster_whisper import WhisperModel
+            self.np, self.sd = np, sd
+            try:
+                self.model = WhisperModel('small', device='cpu', compute_type='int8',
+                                          download_root=str(BASE/'models'), local_files_only=True,
+                                          cpu_threads=max(1, min(6, (os.cpu_count() or 2)//2)))
+            except Exception:
+                self.model = WhisperModel('base', device='cpu', compute_type='int8',
+                                          download_root=str(BASE/'models'), local_files_only=True,
+                                          cpu_threads=max(1, min(4, (os.cpu_count() or 2)//2)))
+                self.emit('notice','small 모델 없음: 기존 base 모델을 사용합니다.')
+            self.init_voice()
+            logging.info('Speech model ready; listening')
+            while not self.stop.is_set():
+                self.reset_mic.clear()
+                try: typed = self.typed.get_nowait()
+                except queue.Empty: typed = None
+                if typed is not None:
+                    self.emit('heard',typed)
+                    try: self.execute(typed)
+                    except Exception:
+                        logging.exception('Typed command failed'); self.say('명령을 처리하지 못했습니다.')
+                    continue
+                if self.paused.is_set():
+                    self.manual.clear()
+                    self.emit('state','마이크 꺼짐')
+                    self.stop.wait(.3)
+                    continue
+                self.emit('state','대기 중 · 아틀라스라고 불러 주세요')
+                voice_session = False
+                finished = False
+                try:
+                    if self.manual.is_set():
+                        self.manual.clear()
+                        command = ''
+                    else:
+                        text = self.transcribe(self.capture(standby=True), standby=True)
+                        if text:
+                            self.emit('wake_heard', text)
+                        if self.reset_mic.is_set() or not self.typed.empty(): continue
+                        if self.paused.is_set() or self.stop.is_set():
+                            continue
+                        if self.manual.is_set():
+                            self.manual.clear(); command = ''
+                        else:
+                            command = wake_command(text)
+                    if command is None:
+                        continue
+                    voice_session = True
+                    self.emit('voice_show', '')
+                    self.emit('state', '호출 성공 · 명령 대기')
+                    try:
+                        import winsound
+                        winsound.Beep(880, 130)
+                    except Exception:
+                        pass
+                    if not command:
+                        self.say('네, 말씀해 주세요.')
+                        if self.paused.is_set() or self.stop.is_set():
+                            continue
+                        self.emit('state','듣는 중 · 지금 말씀해 주세요')
+                        command = self.transcribe(self.capture(timeout=12))
+                        if self.reset_mic.is_set() or not self.typed.empty(): continue
+                    if self.paused.is_set() or self.stop.is_set():
+                        continue
+                    if command:
+                        self.emit('heard', command)
+                        self.execute(command)
+                    else:
+                        self.say('다시 불러 주세요.')
+                    time.sleep(.15)
+                    finished = True
+                except sd.PortAudioError:
+                    self.emit('notice','마이크를 열 수 없습니다. 연결 및 Windows 마이크 권한을 확인하세요.')
+                    self.emit('state','마이크 연결 오류 · 재시도 중')
+                    if not getattr(self, '_mic_error_shown', False):
+                        self.emit('show','')
+                        self._mic_error_shown = True
+                    self.stop.wait(3)
+                except Exception:
+                    logging.exception('Assistant loop failure')
+                    self.emit('notice','일시적인 처리 오류가 발생했습니다. 다시 시도합니다.')
+                    self.stop.wait(1)
+                finally:
+                    if voice_session and finished and not self.paused.is_set() and not self.stop.is_set():
+                        self.emit('voice_done', '')
+        except Exception:
+            logging.exception('Assistant initialization failed')
+            self.emit('state','시작 실패')
+            self.emit('show','')
+            self.emit('notice','ATLAS 설치 프로그램 또는 설치 폴더를 확인해 주세요. jarvis-error.log에서 원인을 확인할 수 있습니다.')
+
+
+
+class UI:
+    def __init__(self, root):
+        self.root = root
+        self.events = queue.Queue()
+        self.worker = Assistant(self.events)
+        self.tray = None
+        self.closed = False
+        self.update_busy = False
+        self.hide_timer = None
+        self.voice_auto_hide = False
+        self.auto_hide_enabled = tk.BooleanVar(value=bool(config().get('auto_hide', True)))
+        root.bind_all('<ButtonPress>', self.cancel_auto_hide, add='+')
+        root.bind_all('<KeyPress>', self.cancel_auto_hide, add='+')
+        root.title('ATLAS // 개인 음성 비서')
+        root.geometry('600x790')
+        root.minsize(560, 735)
+        root.configure(bg='#0b1524')
+        root.protocol('WM_DELETE_WINDOW', self.hide)
+        tk.Label(root,text='A T L A S',font=('Segoe UI',27,'bold'),bg='#0b1524',fg='#75e3ff').pack(pady=(22,3))
+        tk.Label(root,text=f'LOCAL VOICE ASSISTANT   /   {VERSION}',font=('Segoe UI',10),bg='#0b1524',fg='#92aabd').pack()
+        self.state = tk.StringVar(value='시작 중')
+        tk.Label(root,textvariable=self.state,font=('맑은 고딕',14,'bold'),bg='#0b1524',fg='#9be8fb',wraplength=510).pack(pady=15)
+        self.heard = tk.StringVar(value='최근 인식한 말이 여기에 표시됩니다. 저장하지 않습니다.')
+        self.answer = tk.StringVar(value='아틀라스라고 불러 보세요.')
+        for title, variable in [('인식한 말',self.heard),('아틀라스',self.answer)]:
+            tk.Label(root,text=title,font=('맑은 고딕',9,'bold'),bg='#0b1524',fg='#92aabd').pack(anchor='w',padx=26)
+            tk.Label(root,textvariable=variable,justify='left',anchor='w',wraplength=490,bg='#162638',fg='white',font=('맑은 고딕',11),padx=10,pady=8).pack(fill='x',padx=24,pady=(2,8))
+        row=tk.Frame(root,bg='#0b1524'); row.pack(pady=4)
+        self.pause_button=tk.Button(row,text='마이크 끄기',width=13,command=self.toggle_pause);self.pause_button.pack(side='left',padx=4)
+        tk.Button(row,text='직접 호출',width=11,command=self.manual).pack(side='left',padx=4)
+        tk.Button(row,text='숨기기',width=9,command=self.hide).pack(side='left',padx=4)
+        menu_button=tk.Menubutton(row,text='메뉴 ▾',width=9,relief='raised')
+        menu=tk.Menu(menu_button,tearoff=False)
+        menu.add_checkbutton(label='명령 후 자동 숨기기 (10초)',variable=self.auto_hide_enabled,command=self.save_auto_hide)
+        menu.add_separator()
+        menu.add_command(label='완전 종료',command=self.request_quit)
+        menu_button.config(menu=menu);menu_button.pack(side='left',padx=4)
+        row2=tk.Frame(root,bg='#0b1524');row2.pack(pady=4)
+        tk.Button(row2,text='로그인 시 자동 실행 켜기',command=lambda:self.startup(True)).pack(side='left',padx=4)
+        tk.Button(row2,text='자동 실행 끄기',command=lambda:self.startup(False)).pack(side='left',padx=4)
+        row3=tk.Frame(root,bg='#0b1524');row3.pack(pady=4)
+        tk.Button(row3,text='업데이트 확인',command=lambda:self.check_update(True)).pack(side='left',padx=4)
+        tk.Button(row3,text='업데이트 배포처 설정',command=self.set_update_repo).pack(side='left',padx=4)
+        self.notice=tk.StringVar(value='음성은 PC 내부에서 처리됩니다. 날씨 요청 시 도시 좌표만 외부 날씨 서비스로 전송됩니다.')
+        settings=tk.Frame(root,bg='#0b1524'); settings.pack(fill='x',padx=24,pady=5)
+        tk.Label(settings,text='마이크',bg='#0b1524',fg='white').grid(row=0,column=0,sticky='w')
+        self.mic=ttk.Combobox(settings,state='readonly',width=36)
+        self.mic.grid(row=0,column=1,columnspan=2,sticky='ew',padx=5,pady=2)
+        self.mic.bind('<<ComboboxSelected>>',self.mic_selected)
+        tk.Button(settings,text='새로 고침',command=self.refresh_mics).grid(row=0,column=3)
+        self.refresh_mics()
+        tk.Label(settings,text='입력 신호',bg='#0b1524',fg='white').grid(row=1,column=0,sticky='w')
+        self.meter=ttk.Progressbar(settings,maximum=100);self.meter.grid(row=1,column=1,columnspan=3,sticky='ew',padx=5,pady=2)
+        tk.Label(settings,text='감도',bg='#0b1524',fg='white').grid(row=2,column=0,sticky='w')
+        self.sense=ttk.Combobox(settings,state='readonly',values=['낮음','보통','높음'],width=10);self.sense.grid(row=2,column=1,sticky='w',padx=5)
+        self.sense.current(max(0,min(2,int(config().get('sensitivity',3))-1)))
+        self.sense.bind('<<ComboboxSelected>>',lambda e:self.change_setting(sensitivity=self.sense.current()+1))
+        tk.Label(settings,text='날씨 도시',bg='#0b1524',fg='white').grid(row=2,column=2,sticky='e')
+        self.city=ttk.Combobox(settings,state='readonly',values=sorted(CITIES),width=9); self.city.grid(row=2,column=3,pady=3)
+        self.city.set(config().get('city','부산')); self.city.bind('<<ComboboxSelected>>',lambda e:self.change_setting(city=self.city.get()))
+        settings.columnconfigure(1,weight=1)
+        typedrow=tk.Frame(root,bg='#0b1524'); typedrow.pack(fill='x',padx=24,pady=5)
+        self.input=tk.Entry(typedrow,font=('맑은 고딕',11));self.input.pack(side='left',fill='x',expand=True)
+        self.input.bind('<Return>',lambda e:self.send_text())
+        tk.Button(typedrow,text='명령 보내기',command=self.send_text).pack(side='left',padx=5)
+        tk.Label(root,textvariable=self.notice,bg='#0b1524',fg='#b8cad9',font=('맑은 고딕',9),wraplength=505).pack(pady=5)
+        self.make_tray()
+        threading.Thread(target=self.worker.run,daemon=True).start()
+        root.after(100,self.poll)
+        root.after(3000,lambda:self.check_update(False))
+        if '--minimized' in sys.argv or '--hidden' in sys.argv:
+            root.iconify()
+
+    def set_update_repo(self):
+        self.cancel_auto_hide()
+        if self.update_busy: return
+        repo=simpledialog.askstring('업데이트 배포처','신뢰하는 본인 또는 공식 GitHub 공개 저장소를 owner/repo 형식으로 입력하세요. 비우면 자동 확인이 꺼집니다. 이 저장소의 코드가 설치될 수 있습니다.',initialvalue=config().get('update_repo',''),parent=self.root)
+        if repo is None: return
+        repo=repo.strip()
+        if repo and not jarvis_updater.valid_repo(repo):
+            messagebox.showerror('ATLAS','owner/repo 형식으로 입력해 주세요.');return
+        if repo and not messagebox.askyesno('배포처 확인',f'{repo}의 릴리스를 신뢰하시겠습니까? 설치는 매번 직접 승인해야 합니다.'):
+            return
+        save_config(update_repo=repo)
+        self.notice.set('배포처 저장 완료.' if repo else '자동 업데이트 확인 꺼짐.')
+        if repo: self.check_update(True)
+
+    def check_update(self, manual=True):
+        if manual: self.cancel_auto_hide()
+        if self.update_busy: return
+        repo=config().get('update_repo','')
+        if not repo:
+            if manual:
+                self.root.deiconify();self.root.lift()
+                messagebox.showinfo('ATLAS','아직 업데이트 배포처가 없습니다. 배포처 설정에서 신뢰하는 GitHub 저장소를 연결해 주세요.')
+            return
+        self.update_busy=True
+        if manual:
+            self.root.deiconify();self.root.lift()
+            self.notice.set('새 버전 확인 중…')
+        def task():
+            try: self.events.put(('update_result',(jarvis_updater.check(repo),manual)))
+            except Exception as exc:
+                logging.warning('Update check failed: %s',exc);self.events.put(('update_failed',manual))
+        threading.Thread(target=task,daemon=True).start()
+
+    def offer_update(self, release, manual):
+        self.update_busy=False
+        if not release:
+            if manual: self.notice.set('현재 최신 버전입니다.')
+            return
+        self.cancel_auto_hide()
+        self.root.deiconify();self.root.lift()
+        if not messagebox.askyesno('ATLAS 새 버전',f"현재 {VERSION} → {release['tag']}\n배포처: {release['repo']}\n다운로드 및 설치 후 다시 실행할까요?",parent=self.root): return
+        self.update_busy=True;self.notice.set('업데이트 다운로드 및 검증 중…')
+        def task():
+            try:
+                data=jarvis_updater.download(release)
+                (BASE/'pending-release.zip').write_bytes(data)
+                self.events.put(('update_ready',release))
+            except Exception as exc:
+                logging.warning('Update download failed: %s',exc);self.events.put(('update_failed',True))
+        threading.Thread(target=task,daemon=True).start()
+
+    def apply_update(self, release):
+        try:
+            subprocess.Popen([str(Path(sys.executable).with_name('pythonw.exe')),str(BASE/'jarvis_apply.py'),release['tag'],release['digest']],cwd=BASE)
+        except OSError:
+            self.update_busy=False;self.notice.set('업데이트 실행 실패. 기존 버전은 유지됩니다.');return
+        self.quit()
+
+    def send_text(self):
+        text=self.input.get().strip()
+        if text:
+            self.input.delete(0,'end'); self.worker.typed.put(wake_command(text) or text)
+
+    def change_setting(self, **kwargs):
+        try:
+            save_config(**kwargs)
+            if 'mic_device' in kwargs or 'sensitivity' in kwargs: self.worker.reset_mic.set()
+        except Exception: self.notice.set('설정을 저장하지 못했습니다.')
+
+    def refresh_mics(self):
+        self.devices=[None]; labels=['Windows 기본 마이크']
+        try:
+            import sounddevice as sd
+            for i,d in enumerate(sd.query_devices()):
+                if d['max_input_channels']>0:
+                    self.devices.append(i);labels.append(f'{i}: {d["name"]}')
+        except Exception: pass
+        self.mic['values']=labels
+        selected=config().get('mic_device')
+        self.mic.current(self.devices.index(selected) if selected in self.devices else 0)
+
+    def mic_selected(self,event=None):
+        self.change_setting(mic_device=self.devices[self.mic.current()])
+
+    def make_tray(self):
+        try:
+            import pystray
+            from PIL import Image, ImageDraw
+            im=Image.new('RGB',(64,64),'#0b1524'); d=ImageDraw.Draw(im)
+            d.ellipse((5,5,59,59),outline='#75e3ff',width=4)
+            d.arc((16,16,48,48),0,300,fill='#75e3ff',width=4)
+            d.ellipse((27,27,37,37),fill='#ffffff')
+            menu=pystray.Menu(pystray.MenuItem('창 열기',lambda *a:self.events.put(('show','')),default=True),
+                              pystray.MenuItem('마이크 켜기 / 끄기',lambda *a:self.events.put(('toggle',''))),
+                              pystray.MenuItem('완전 종료',lambda *a:self.events.put(('quit',''))))
+            self.tray=pystray.Icon('ATLAS',im,'ATLAS · 음성 비서',menu)
+            threading.Thread(target=self.run_tray,daemon=True).start()
+        except Exception:
+            logging.exception('Tray initialization failed')
+            self.tray=None
+
+    def run_tray(self):
+        try:
+            self.tray.run()
+        except Exception:
+            logging.exception('Tray failed')
+            self.events.put(('trayfailed',''))
+
+    def startup(self,enable):
+        try:
+            set_startup(enable)
+            self.notice.set('다음 Windows 로그인부터 자동 실행됩니다.' if enable else '자동 실행을 해제했습니다.')
+        except Exception:
+            logging.exception('Startup shortcut failed')
+            messagebox.showerror('ATLAS','자동 실행 설정에 실패했습니다. 설치 경로를 확인하세요.')
+
+    def manual(self):
+        self.worker.paused.clear(); self.worker.manual.set(); self.pause_button.config(text='마이크 끄기')
+
+    def toggle_pause(self):
+        self.cancel_auto_hide()
+        if self.worker.paused.is_set():
+            self.worker.paused.clear();self.pause_button.config(text='마이크 끄기')
+        else:
+            self.worker.paused.set();self.worker.manual.clear();self.pause_button.config(text='마이크 켜기')
+            self.state.set('마이크 정지 요청 중')
+
+    def cancel_auto_hide(self, event=None):
+        self.voice_auto_hide = False
+        if self.hide_timer is not None:
+            self.root.after_cancel(self.hide_timer)
+            self.hide_timer = None
+
+    def show_voice(self):
+        self.cancel_auto_hide()
+        self.voice_auto_hide = True
+        self.root.deiconify(); self.root.lift()
+
+    def schedule_auto_hide(self):
+        if (self.voice_auto_hide and self.auto_hide_enabled.get()
+                and not self.worker.paused.is_set() and not self.update_busy):
+            if self.hide_timer is not None:
+                self.root.after_cancel(self.hide_timer)
+            self.hide_timer = self.root.after(10000, self.hide_after_voice)
+
+    def hide_after_voice(self):
+        self.hide_timer = None
+        if (self.voice_auto_hide and self.auto_hide_enabled.get()
+                and not self.worker.paused.is_set() and not self.update_busy):
+            self.hide()
+
+    def save_auto_hide(self):
+        self.cancel_auto_hide()
+        self.change_setting(auto_hide=bool(self.auto_hide_enabled.get()))
+
+    def hide(self):
+        self.cancel_auto_hide()
+        self.root.iconify()
+
+    def request_quit(self):
+        self.cancel_auto_hide()
+        self.root.deiconify(); self.root.lift()
+        if messagebox.askyesno('ATLAS 완전 종료', '완전히 종료하면 음성 호출이 중단됩니다. 종료하시겠습니까?', parent=self.root):
+            self.quit()
+
+    def quit(self):
+        self.cancel_auto_hide()
+        self.closed=True;self.worker.stop.set();self.worker.paused.set()
+        if self.tray:
+            self.tray.stop()
+        self.root.destroy()
+
+    def poll(self):
+        try:
+            while True:
+                kind,text=self.events.get_nowait()
+                if kind=='state':
+                    self.state.set(text)
+                    if text in ('마이크 꺼짐','말하는 중','생각하는 중','날씨 조회 중'): self.meter['value']=0
+                    self.pause_button.config(text='마이크 켜기' if self.worker.paused.is_set() else '마이크 끄기')
+                elif kind=='level': self.meter['value']=text
+                elif kind in ('heard','wake_heard'): self.heard.set(text)
+                elif kind=='answer': self.answer.set(text[:650])
+                elif kind=='notice': self.notice.set(text)
+                elif kind=='update_check': self.check_update(True)
+                elif kind=='update_result': self.offer_update(*text)
+                elif kind=='update_ready':
+                    self.apply_update(text)
+                    if self.closed: return
+                elif kind=='update_failed':
+                    self.update_busy=False
+                    if text: self.notice.set('업데이트 확인 또는 다운로드 실패. 배포처와 인터넷을 확인하세요.')
+                elif kind=='voice_show': self.show_voice()
+                elif kind=='voice_done': self.schedule_auto_hide()
+                elif kind=='show': self.cancel_auto_hide();self.root.deiconify();self.root.lift()
+                elif kind=='trayfailed': self.cancel_auto_hide();self.tray=None;self.root.deiconify()
+                elif kind=='toggle': self.toggle_pause()
+                elif kind=='quit':
+                    self.request_quit()
+                    if self.closed: return
+        except queue.Empty:
+            pass
+        if not self.closed:
+            self.root.after(100,self.poll)
+
+if __name__ == '__main__':
+    # A named Windows mutex prevents two listeners after repeated launches.
+    mutex = None
+    if os.name == 'nt':
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+        kernel.CreateMutexW.restype = ctypes.c_void_p
+        mutex = kernel.CreateMutexW(None, False, 'Local\\JARVIS_VOICE_ASSISTANT_01')
+        if mutex and ctypes.get_last_error() == 183:
+            raise SystemExit(0)
+    try:
+        root=tk.Tk(); app=UI(root);root.mainloop()
+    except Exception:
+        logging.exception('UI startup failed')
+        if os.name == 'nt':
+            ctypes.windll.user32.MessageBoxW(None,'ATLAS 시작 실패. 설치 폴더의 jarvis-error.log를 확인해 주세요.','ATLAS',0x10)
+        raise
