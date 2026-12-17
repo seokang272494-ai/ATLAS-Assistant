@@ -1,6 +1,7 @@
 """Local app discovery and public weather forecasts. No command shell execution."""
 import os
 import csv
+import logging
 import io
 import time
 import subprocess
@@ -137,8 +138,9 @@ BLOCK=('powershell','commandprompt','명령프롬프트','registryeditor','레�
 
 def app_request(text):
     k=normalize(text)
+    if k.startswith('아틀라스'): k=k[len('아틀라스'):]
     # Match the action at the end, with polite fillers only next to it.
-    m=re.fullmatch(r'(.+?)(?:앱|프로그램)?(?:을|를)?(?:좀|조금|한번)?(?:실행시켜(?:줘|주세요)?|실행해(?:줘|주세요|봐)?|실행|열어(?:줘|주세요|봐|줄래)?|켜(?:줘|주세요|봐|줄래)?|시작해(?:줘|주세요)?|띄워(?:줘|주세요)?|틀어(?:줘|주세요)?|실행해줄래)',k)
+    m=re.fullmatch(r'(.+?)(?:앱|프로그램)?(?:을|를)?(?:좀|조금|한번)?(?:실행시켜(?:줘|주세요)?|실행해(?:줘|주세요|봐)?|실행|열어(?:줘|주세요|봐|줄래)?|켜(?:줘|주세요|봐|줄래)?|시작해(?:줘|주세요)?|띄워(?:줘|주세요)?|틀어(?:줘|주세요)?|실행해줄래|실행해줄수있어|켜줄수있어|열어줄수있어|실행하기|켜기|열기)',k)
     if m: return m[1]
     m=re.fullmatch(r'(?:앱|프로그램)(.+?)(?:실행|열기|켜기)',k)
     return m[1] if m else None
@@ -271,37 +273,94 @@ def app_status(query, fetch=running_process_names):
     except (OSError,ValueError,subprocess.SubprocessError,LookupError):
         return None
 
+# Only known application executables, in fixed installation locations.
+# No arbitrary spoken path, command line, script, or installer is executed.
+STANDARD_APPS = {
+    'chrome.exe': ('Google Chrome',(('PROGRAMFILES','Google/Chrome/Application/chrome.exe'),('PROGRAMFILES(X86)','Google/Chrome/Application/chrome.exe'),('LOCALAPPDATA','Google/Chrome/Application/chrome.exe'))),
+    'msedge.exe': ('Microsoft Edge',(('PROGRAMFILES(X86)','Microsoft/Edge/Application/msedge.exe'),('PROGRAMFILES','Microsoft/Edge/Application/msedge.exe'))),
+    'kakaotalk.exe': ('카카오톡',(('PROGRAMFILES(X86)','Kakao/KakaoTalk/KakaoTalk.exe'),('PROGRAMFILES','Kakao/KakaoTalk/KakaoTalk.exe'))),
+    'steam.exe': ('Steam',(('PROGRAMFILES(X86)','Steam/steam.exe'),('PROGRAMFILES','Steam/steam.exe'))),
+    'winword.exe': ('Word',(('PROGRAMFILES','Microsoft Office/root/Office16/WINWORD.EXE'),('PROGRAMFILES(X86)','Microsoft Office/root/Office16/WINWORD.EXE'))),
+    'excel.exe': ('Excel',(('PROGRAMFILES','Microsoft Office/root/Office16/EXCEL.EXE'),('PROGRAMFILES(X86)','Microsoft Office/root/Office16/EXCEL.EXE'))),
+    'powerpnt.exe': ('PowerPoint',(('PROGRAMFILES','Microsoft Office/root/Office16/POWERPNT.EXE'),('PROGRAMFILES(X86)','Microsoft Office/root/Office16/POWERPNT.EXE'))),
+}
+def standard_app(query):
+    if os.name!='nt': return None
+    for exe in KNOWN_EXECUTABLES.get(normalize(query),()):
+        key=exe.lower()
+        if key not in STANDARD_APPS: continue
+        name,locations=STANDARD_APPS[key]
+        # App Paths is a normal Windows registration, not a shell command.
+        try:
+            import winreg
+            for hive in (winreg.HKEY_CURRENT_USER,winreg.HKEY_LOCAL_MACHINE):
+                for view in (0,winreg.KEY_WOW64_64KEY,winreg.KEY_WOW64_32KEY):
+                    try:
+                        with winreg.OpenKey(hive,'SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\'+exe,0,winreg.KEY_READ|view) as reg:
+                            raw,kind=winreg.QueryValueEx(reg,'')
+                        if not isinstance(raw,str): continue
+                        path=Path(os.path.expandvars(raw.strip().strip('"')))
+                        if path.is_absolute() and path.name.lower()==key and path.is_file():
+                            return name,'known_exe',str(path)
+                    except OSError: continue
+        except (ImportError,AttributeError): pass
+        for env,relative in locations:
+            root=os.environ.get(env)
+            if root:
+                path=Path(root)/relative
+                if path.is_file(): return name,'known_exe',str(path)
+    return None
+
+def launch_routes(query,apps):
+    match=match_app(query,apps)
+    if match is None: return []
+    k=normalize(query)
+    names=ALIASES.get(k,(normalize(match[0]),))
+    exact=[a for a in apps if not blocked(a[0]) and normalize(a[0]) in names]
+    # Existing Windows shortcuts preserve game-launcher arguments. Prefer
+    # them over AppsFolder activation; retain only exact same-title matches.
+    routes=sorted(exact,key=lambda a:(0 if a[1]=='link' else 1,0 if normalize(a[0])==normalize(match[0]) else 1))
+    return list(dict.fromkeys(routes+[match]))
+
+def execute_launch_route(route):
+    name,kind,target=route
+    if kind=='link':
+        os.startfile(target)
+    elif kind=='app':
+        # ShellExecute handles registered AppUserModelIDs without spawning
+        # a command shell. An Explorer dispatch is the compatibility fallback.
+        try: os.startfile('shell:AppsFolder\\'+target)
+        except OSError:
+            exe=Path(os.environ.get('SystemRoot',r'C:\Windows'))/'explorer.exe'
+            subprocess.Popen([str(exe),'shell:AppsFolder\\'+target],shell=False)
+    elif kind=='known_exe':
+        if Path(target).name.lower() not in STANDARD_APPS: raise ValueError('Unapproved executable')
+        subprocess.Popen([target],cwd=str(Path(target).parent),shell=False)
+    else: raise ValueError('Unknown app route')
+
 def launch_app(query, apps=None, verify=True):
     if blocked(query): return 'blocked',query,[]
     apps=installed_apps() if apps is None else apps
-    a=match_app(query,apps)
-    if a is None and normalize(query) in ('크롬','구글크롬','chrome','googlechrome') and os.name=='nt':
-        for env in ('PROGRAMFILES','PROGRAMFILES(X86)','LOCALAPPDATA'):
-            root=os.environ.get(env)
-            if not root: continue
-            path=Path(root)/'Google/Chrome/Application/chrome.exe'
-            if path.is_file():
-                a=('Google Chrome','known_exe',str(path))
-                break
-    if a is None: return 'missing',query,app_candidates(query,apps)
-    name,kind,target=a
-    try:
-        if kind=='app':
-            exe=Path(os.environ.get('SystemRoot',r'C:\Windows'))/'explorer.exe'
-            subprocess.Popen([str(exe),'shell:AppsFolder\\'+target],shell=False)
-        elif kind=='link':
-            os.startfile(target)
-        elif kind=='known_exe' and normalize(query) in ('크롬','구글크롬','chrome','googlechrome'):
-            subprocess.Popen([target],shell=False)
-        else:
-            return 'failed',name,[]
-    except (OSError,ValueError):
-        return 'failed',name,[]
-    if verify and normalize(query) in KNOWN_EXECUTABLES:
-        # A process is evidence of activity, not proof a game is ready to play.
-        time.sleep(.6)
-        if app_status(query) is True: return 'running',name,[]
-    return 'requested',name,[]
+    routes=launch_routes(query,apps)
+    direct=standard_app(query)
+    # A known registered browser/office executable is more reliable than
+    # forwarding its name through Explorer.
+    if direct: routes.insert(0,direct)
+    if not routes: return 'missing',query,app_candidates(query,apps)
+    for route in routes:
+        name,kind,target=route
+        try:
+            execute_launch_route(route)
+        except (OSError,ValueError):
+            logging.warning('App launch route failed: %s (%s)',name,kind,exc_info=True)
+            continue
+        if verify and normalize(query) in KNOWN_EXECUTABLES:
+            time.sleep(.6)
+            if app_status(query) is True: return 'running',name,[]
+        # Never launch another route automatically after a successful
+        # dispatch; slow programs may still be starting.
+        return 'requested',name,[]
+    return 'failed',routes[0][0],[]
 
 def open_app(query):
     status,name,_=launch_app(query)
