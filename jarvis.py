@@ -72,6 +72,8 @@ class Assistant:
         self.history = []
         self.history_reset = threading.Event()
         self.model = None
+        self.speech_device = 'cpu'
+        self.speech_model_name = None
         self.timer = None
         self.timer_deadline = None
         self.np = self.sd = None
@@ -202,6 +204,45 @@ class Assistant:
                 wave *= min(3.0, .35 / peak)
         return wave
 
+    def load_speech_model(self, allow_gpu=False):
+        # Only use the already installed local models. No driver installation or
+        # external requests, and a GPU failure must not stop CPU voice operation.
+        threads = max(1, min(8, (os.cpu_count() or 2)//2))
+        self.model = None
+        if allow_gpu:
+            try:
+                import ctranslate2
+                if ctranslate2.get_cuda_device_count() > 0:
+                    supported = ctranslate2.get_supported_compute_types('cuda')
+                    compute = next((x for x in ('int8_float16','float16','int8_float32') if x in supported),None)
+                    if compute:
+                        self.model = self.whisper_factory('small',device='cuda',compute_type=compute,
+                            download_root=str(BASE/'models'),local_files_only=True,cpu_threads=threads)
+                        # The actual decoder can fail even if initialization succeeded.
+                        # A short synthetic input checks runtime library availability.
+                        segments, _ = self.model.transcribe(self.np.zeros(16000,dtype=self.np.float32),
+                            language='ko',beam_size=1,without_timestamps=True,temperature=0.0)
+                        list(segments)
+                        self.speech_device = 'cuda'
+                        self.speech_model_name = 'small'
+                        self.emit('speech_backend','Whisper small · GPU')
+                        return
+            except Exception:
+                logging.exception('GPU speech initialization failed; falling back')
+            self.model = None
+            self.emit('notice','GPU 가속을 사용할 수 없어 기존 CPU 음성 인식을 사용합니다.')
+        for name in ('small','base'):
+            try:
+                self.model = self.whisper_factory(name,device='cpu',compute_type='int8',
+                    download_root=str(BASE/'models'),local_files_only=True,cpu_threads=threads)
+                self.speech_device = 'cpu'
+                self.speech_model_name = name
+                self.emit('speech_backend',f'Whisper {name} · CPU')
+                return
+            except Exception:
+                logging.exception('CPU speech model %s unavailable',name)
+        raise RuntimeError('No local speech model available')
+
     def transcribe(self, wave, standby=False):
         if wave is None:
             return ''
@@ -213,9 +254,26 @@ class Assistant:
         options = dict(language='ko', beam_size=mode['wake_beam'] if standby else mode['command_beam'],
                        condition_on_previous_text=False, vad_filter=(not standby and mode['vad'] and len(wave) > 96000),
                        temperature=0.0, without_timestamps=True)
-        segments, _ = self.model.transcribe(wave, **options)
+        def decode(opts):
+            segments, _ = self.model.transcribe(wave, **opts)
+            return list(segments)
+        try:
+            segments = decode(options)
+        except Exception:
+            if self.speech_device != 'cuda':
+                raise
+            logging.exception('GPU decode failed; falling back to CPU')
+            self.load_speech_model(allow_gpu=False)
+            segments = decode(options)
         result = ' '.join(seg.text.strip() for seg in segments
                           if speech_segment_usable(seg.no_speech_prob, seg.avg_logprob, mode)).strip()
+        # One bounded retry for a real command only; no repeated wake decoding.
+        if not result and not standby and len(wave) >= 4800 and not self.stop.is_set() and not self.paused.is_set():
+            if mode['command_beam'] < 5 and any(seg.no_speech_prob < .65 for seg in segments):
+                retry = dict(options,beam_size=5,vad_filter=False)
+                segments = decode(retry)
+                result = ' '.join(seg.text.strip() for seg in segments
+                                  if speech_segment_usable(seg.no_speech_prob, seg.avg_logprob, mode)).strip()
         done = time.monotonic()
         last = getattr(self,'last_voice',None)
         endpoint = max(0,started-last) if last is not None else 0
@@ -337,15 +395,8 @@ class Assistant:
             import sounddevice as sd
             from faster_whisper import WhisperModel
             self.np, self.sd = np, sd
-            try:
-                self.model = WhisperModel('small', device='cpu', compute_type='int8',
-                                          download_root=str(BASE/'models'), local_files_only=True,
-                                          cpu_threads=max(1, min(6, (os.cpu_count() or 2)//2)))
-            except Exception:
-                self.model = WhisperModel('base', device='cpu', compute_type='int8',
-                                          download_root=str(BASE/'models'), local_files_only=True,
-                                          cpu_threads=max(1, min(4, (os.cpu_count() or 2)//2)))
-                self.emit('notice','small 모델 없음: 기존 base 모델을 사용합니다.')
+            self.whisper_factory = WhisperModel
+            self.load_speech_model(allow_gpu=config().get('speech_acceleration','cpu') == 'auto')
             self.init_voice()
             logging.info('Speech model ready; listening')
             while not self.stop.is_set():
@@ -525,6 +576,13 @@ class UI:
         selected=config().get('speech_mode','balanced')
         self.speech.current(modes.index(selected) if selected in modes else 1)
         self.speech.bind('<<ComboboxSelected>>',lambda e:self.change_setting(speech_mode=modes[self.speech.current()]))
+        tk.Label(settings,text='처리 장치',bg='#0b1524',fg='white').grid(row=3,column=2,sticky='e')
+        self.accel=ttk.Combobox(settings,state='readonly',values=['CPU','GPU 자동'],width=10)
+        self.accel.grid(row=3,column=3,pady=2)
+        self.accel.current(1 if config().get('speech_acceleration')=='auto' else 0)
+        self.accel.bind('<<ComboboxSelected>>',self.acceleration_selected)
+        self.speech_backend=tk.StringVar(value='음성 엔진 준비 중')
+        tk.Label(settings,textvariable=self.speech_backend,bg='#0b1524',fg='#92aabd',anchor='w').grid(row=5,column=0,columnspan=4,sticky='ew',pady=2)
         self.speech_stats=tk.StringVar(value='마지막 인식: 아직 측정되지 않음')
         tk.Label(settings,textvariable=self.speech_stats,bg='#0b1524',fg='#92aabd',anchor='w').grid(row=4,column=0,columnspan=4,sticky='ew',pady=3)
         settings.columnconfigure(1,weight=1)
@@ -667,6 +725,11 @@ class UI:
         if text:
             self.input.delete(0,'end'); self.worker.typed.put(wake_command(text) or text)
 
+    def acceleration_selected(self,event=None):
+        requested='auto' if self.accel.current()==1 else 'cpu'
+        self.change_setting(speech_acceleration=requested)
+        self.notice.set('처리 장치 설정 저장: ATLAS를 완전 종료하고 다시 실행하면 적용됩니다. GPU 미지원 시 CPU로 돌아갑니다.')
+
     def change_setting(self, **kwargs):
         try:
             save_config(**kwargs)
@@ -786,6 +849,7 @@ class UI:
                     self.pause_button.config(text='마이크 켜기' if self.worker.paused.is_set() else '마이크 끄기')
                 elif kind=='level': self.meter['value']=text
                 elif kind=='speech_stats': self.speech_stats.set(text)
+                elif kind=='speech_backend': self.speech_backend.set(text)
                 elif kind in ('heard','wake_heard'): self.heard.set(text)
                 elif kind=='answer': self.answer.set(text[:650])
                 elif kind=='notice': self.notice.set(text)
