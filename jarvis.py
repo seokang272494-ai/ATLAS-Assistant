@@ -75,6 +75,8 @@ class Assistant:
         self.model = None
         self.speech_device = 'cpu'
         self.speech_model_name = None
+        self.noise_estimate = {}
+        self.input_signal = 0
         self.timer = None
         self.timer_deadline = None
         self.np = self.sd = None
@@ -132,10 +134,12 @@ class Assistant:
         except Exception:
             rate = int(device['default_samplerate'])
         block = int(rate * .1)
-        pre = deque(maxlen=5)
+        pre = deque(maxlen=7)
         frames = []
         silence = 0
-        noise = 25.0
+        noise_key = (index,rate)
+        noise = self.noise_estimate.get(noise_key,25.0)
+        ambient = deque(maxlen=12)
         voiced = 0
         last_voice = None
         mode = speech_mode(c.get('speech_mode', 'balanced'))
@@ -165,7 +169,15 @@ class Assistant:
                 rms = float(np.sqrt(np.mean(samples * samples)))
                 self.emit('level', min(100, round(rms / 20)))
                 threshold = max(floor, noise * multiplier)
-                active = rms >= threshold
+                # Hysteresis: quiet syllables within an utterance should not
+                # end it prematurely. Calibrate only from non-speech samples.
+                active = rms >= (threshold * .65 if frames else threshold)
+                if not frames:
+                    ambient.append(rms)
+                    if len(ambient) >= 6:
+                        baseline = float(np.percentile(list(ambient),20))
+                        noise = .85 * noise + .15 * min(baseline, floor*4)
+                        self.noise_estimate[noise_key] = noise
                 if not frames:
                     if active:
                         frames.extend(pre)
@@ -175,6 +187,7 @@ class Assistant:
                     else:
                         pre.append(raw)
                         noise = noise * .95 + rms * .05
+                        self.noise_estimate[noise_key] = noise
                 else:
                     frames.append(raw)
                     silence = 0 if active else silence + 1
@@ -189,7 +202,7 @@ class Assistant:
         if not frames or self.stop.is_set() or self.paused.is_set() or (standby and self.manual.is_set()):
             return None
         # Keep a short trailing margin without decoding the whole pause.
-        trim = max(0, silence - 2)
+        trim = max(0, silence - 3)
         if trim and len(frames) > trim:
             frames = frames[:-trim]
         self.last_voice = last_voice
@@ -209,6 +222,9 @@ class Assistant:
         # Only use the already installed local models. No driver installation or
         # external requests, and a GPU failure must not stop CPU voice operation.
         threads = max(1, min(8, (os.cpu_count() or 2)//2))
+        chosen = config().get('speech_model','small')
+        chosen = chosen if chosen in ('base','small','medium') else 'small'
+        candidates = tuple(dict.fromkeys((chosen,'small','base')))
         self.model = None
         if allow_gpu:
             try:
@@ -217,7 +233,7 @@ class Assistant:
                     supported = ctranslate2.get_supported_compute_types('cuda')
                     compute = next((x for x in ('int8_float16','float16','int8_float32') if x in supported),None)
                     if compute:
-                        self.model = self.whisper_factory('small',device='cuda',compute_type=compute,
+                        self.model = self.whisper_factory(chosen,device='cuda',compute_type=compute,
                             download_root=str(BASE/'models'),local_files_only=True,cpu_threads=threads)
                         # The actual decoder can fail even if initialization succeeded.
                         # A short synthetic input checks runtime library availability.
@@ -225,20 +241,21 @@ class Assistant:
                             language='ko',beam_size=1,without_timestamps=True,temperature=0.0)
                         list(segments)
                         self.speech_device = 'cuda'
-                        self.speech_model_name = 'small'
-                        self.emit('speech_backend','Whisper small · GPU')
+                        self.speech_model_name = chosen
+                        self.emit('speech_backend',f'Whisper {chosen} · GPU')
                         return
             except Exception:
                 logging.exception('GPU speech initialization failed; falling back')
             self.model = None
             self.emit('notice','GPU 가속을 사용할 수 없어 기존 CPU 음성 인식을 사용합니다.')
-        for name in ('small','base'):
+        for name in candidates:
             try:
                 self.model = self.whisper_factory(name,device='cpu',compute_type='int8',
                     download_root=str(BASE/'models'),local_files_only=True,cpu_threads=threads)
                 self.speech_device = 'cpu'
                 self.speech_model_name = name
                 self.emit('speech_backend',f'Whisper {name} · CPU')
+                if name != chosen: self.emit('notice',f'{chosen} 모델이 준비되지 않아 {name} 모델을 사용합니다.')
                 return
             except Exception:
                 logging.exception('CPU speech model %s unavailable',name)
@@ -556,6 +573,7 @@ class UI:
         self.closed = False
         self.update_busy = False
         self.ai_busy = False
+        self.speech_download_busy = False
         self.hide_timer = None
         self.voice_auto_hide = False
         self.auto_hide_enabled = tk.BooleanVar(value=bool(config().get('auto_hide', True)))
@@ -563,89 +581,187 @@ class UI:
         self.spoken_wake = tk.BooleanVar(value=bool(config().get('spoken_wake', False)))
         root.bind_all('<ButtonPress>', self.cancel_auto_hide, add='+')
         root.bind_all('<KeyPress>', self.cancel_auto_hide, add='+')
-        root.title('ATLAS // 개인 음성 비서')
-        root.geometry('620x850')
-        root.minsize(560, 735)
-        root.configure(bg='#0b1524')
-        root.protocol('WM_DELETE_WINDOW', self.hide)
-        tk.Label(root,text='A T L A S',font=('Segoe UI',27,'bold'),bg='#0b1524',fg='#75e3ff').pack(pady=(22,3))
-        tk.Label(root,text=f'LOCAL VOICE ASSISTANT   /   {VERSION}',font=('Segoe UI',10),bg='#0b1524',fg='#92aabd').pack()
-        self.state = tk.StringVar(value='시작 중')
-        tk.Label(root,textvariable=self.state,font=('맑은 고딕',14,'bold'),bg='#0b1524',fg='#9be8fb',wraplength=510).pack(pady=15)
-        self.heard = tk.StringVar(value='최근 인식한 말이 여기에 표시됩니다. 저장하지 않습니다.')
-        self.answer = tk.StringVar(value='아틀라스라고 불러 보세요.')
-        for title, variable in [('인식한 말',self.heard),('아틀라스',self.answer)]:
-            tk.Label(root,text=title,font=('맑은 고딕',9,'bold'),bg='#0b1524',fg='#92aabd').pack(anchor='w',padx=26)
-            tk.Label(root,textvariable=variable,justify='left',anchor='w',wraplength=490,bg='#162638',fg='white',font=('맑은 고딕',11),padx=10,pady=8).pack(fill='x',padx=24,pady=(2,8))
-        row=tk.Frame(root,bg='#0b1524'); row.pack(pady=4)
-        self.pause_button=tk.Button(row,text='마이크 끄기',width=13,command=self.toggle_pause);self.pause_button.pack(side='left',padx=4)
-        tk.Button(row,text='직접 호출',width=11,command=self.manual).pack(side='left',padx=4)
-        tk.Button(row,text='숨기기',width=9,command=self.hide).pack(side='left',padx=4)
-        menu_button=tk.Menubutton(row,text='메뉴 ▾',width=9,relief='raised')
-        menu=tk.Menu(menu_button,tearoff=False)
+        root.title('ATLAS | Voice Console')
+        root.geometry('900x720')
+        root.minsize(780,650)
+        root.configure(bg='#080f1c')
+        root.protocol('WM_DELETE_WINDOW',self.hide)
+        bg='#080f1c'; panel='#111e30'; edge='#233b54'; cyan='#63e6ff'; muted='#94a8be'
+        self.theme=(bg,panel,edge,cyan,muted)
+        style=ttk.Style(root)
+        style.theme_use('clam')
+        style.configure('Atlas.TCombobox',fieldbackground='#192c42',background='#233b54',foreground='#e5eff8',arrowcolor=cyan,selectbackground='#192c42',selectforeground='#e5eff8',bordercolor=edge,lightcolor=edge,darkcolor=edge)
+        style.map('Atlas.TCombobox',fieldbackground=[('readonly','#192c42')],foreground=[('readonly','#e5eff8')])
+        style.configure('Atlas.Horizontal.TProgressbar',troughcolor='#192c42',background=cyan,bordercolor=panel,lightcolor=cyan,darkcolor=cyan)
+        def label(parent,text='',**kw):
+            return tk.Label(parent,text=text,bg=kw.pop('bg',panel),fg=kw.pop('fg','#e5eff8'),font=kw.pop('font',('맑은 고딕',10)),**kw)
+        def button(parent,text,action,primary=False,**kw):
+            return tk.Button(parent,text=text,command=action,bg=cyan if primary else '#1b2e45',fg=bg if primary else '#e5eff8',activebackground='#a5f3ff' if primary else '#304b67',activeforeground=bg if primary else 'white',disabledforeground='#64778c',relief='flat',bd=0,padx=12,pady=8,font=('맑은 고딕',10,'bold' if primary else 'normal'),cursor='hand2',**kw)
+        header=tk.Frame(root,bg=bg);header.pack(fill='x',padx=22,pady=(17,10))
+        label(header,'A T L A S',bg=bg,fg=cyan,font=('Segoe UI',23,'bold')).pack(side='left')
+        label(header,'VOICE CONSOLE   /   '+VERSION,bg=bg,fg=muted,font=('Segoe UI',10)).pack(side='left',padx=16)
+        menu_button=tk.Menubutton(header,text='설정  ▾',bg='#1b2e45',fg='white',activebackground=edge,activeforeground='white',relief='flat',padx=14,pady=8,font=('맑은 고딕',10))
+        menu=tk.Menu(menu_button,tearoff=False,bg=panel,fg='white',activebackground=edge,activeforeground='white')
         menu.add_checkbutton(label='명령 후 자동 숨기기 (10초)',variable=self.auto_hide_enabled,command=self.save_auto_hide)
         menu.add_checkbutton(label='연속 명령 듣기 (최대 2회)',variable=self.followup_enabled,command=lambda:self.change_setting(followup=bool(self.followup_enabled.get())))
-        menu.add_checkbutton(label='호출 시 음성 인사 (느려질 수 있음)',variable=self.spoken_wake,command=lambda:self.change_setting(spoken_wake=bool(self.spoken_wake.get())))
+        menu.add_checkbutton(label='호출 시 음성 인사',variable=self.spoken_wake,command=lambda:self.change_setting(spoken_wake=bool(self.spoken_wake.get())))
+        menu.add_separator()
         menu.add_command(label='기억 관리',command=self.memory_manage)
         menu.add_command(label='온라인 학습 검색 도움말',command=self.reference_help)
+        menu.add_command(label='로그인 시 자동 실행 켜기',command=lambda:self.startup(True))
+        menu.add_command(label='자동 실행 끄기',command=lambda:self.startup(False))
+        menu.add_command(label='업데이트 배포처 설정',command=self.set_update_repo)
         menu.add_separator()
         menu.add_command(label='완전 종료',command=self.request_quit)
-        menu_button.config(menu=menu);menu_button.pack(side='left',padx=4)
-        row2=tk.Frame(root,bg='#0b1524');row2.pack(pady=4)
-        tk.Button(row2,text='로그인 시 자동 실행 켜기',command=lambda:self.startup(True)).pack(side='left',padx=4)
-        tk.Button(row2,text='자동 실행 끄기',command=lambda:self.startup(False)).pack(side='left',padx=4)
-        row3=tk.Frame(root,bg='#0b1524');row3.pack(pady=4)
-        tk.Button(row3,text='업데이트 확인',command=lambda:self.check_update(True)).pack(side='left',padx=4)
-        tk.Button(row3,text='업데이트 배포처 설정',command=self.set_update_repo).pack(side='left',padx=4)
-        tk.Button(row3,text='AI 대화 설정',command=self.ai_settings).pack(side='left',padx=4)
-        self.notice=tk.StringVar(value='음성은 PC 내부 처리. 날씨와 온라인 검색은 요청한 도시 좌표 또는 검색어만 외부 서비스로 전송합니다.')
-        self.reference_url=''
-        self.source_button=tk.Button(row3,text='자료 출처',state='disabled',command=self.open_reference_source)
-        self.source_button.pack(side='left',padx=4)
-        settings=tk.Frame(root,bg='#0b1524'); settings.pack(fill='x',padx=24,pady=5)
-        tk.Label(settings,text='마이크',bg='#0b1524',fg='white').grid(row=0,column=0,sticky='w')
-        self.mic=ttk.Combobox(settings,state='readonly',width=36)
-        self.mic.grid(row=0,column=1,columnspan=2,sticky='ew',padx=5,pady=2)
+        menu_button.config(menu=menu);menu_button.pack(side='right')
+        button(header,'업데이트',lambda:self.check_update(True)).pack(side='right',padx=8)
+
+        body=tk.Frame(root,bg=bg);body.pack(fill='both',expand=True,padx=22,pady=(0,10))
+        body.columnconfigure(0,weight=5,minsize=320);body.columnconfigure(1,weight=4,minsize=330);body.rowconfigure(0,weight=1)
+        left=tk.Frame(body,bg=panel,highlightbackground=edge,highlightthickness=1)
+        left.grid(row=0,column=0,sticky='nsew',padx=(0,9))
+        right=tk.Frame(body,bg=panel,highlightbackground=edge,highlightthickness=1)
+        right.grid(row=0,column=1,sticky='nsew',padx=(9,0))
+        label(left,'01   /   VOICE LINK',fg=muted,font=('Segoe UI',10,'bold')).pack(anchor='w',padx=18,pady=(15,0))
+        self.orb=tk.Canvas(left,width=280,height=200,bg=panel,highlightthickness=0)
+        self.orb.pack(pady=(3,0),fill='x')
+        self.orb.bind('<Configure>',lambda e:self.draw_orb())
+        self.state=tk.StringVar(value='시작 중')
+        label(left,fg=cyan,font=('맑은 고딕',13,'bold'),textvariable=self.state,wraplength=340).pack(padx=12,pady=(0,8))
+        self.meter=ttk.Progressbar(left,maximum=100,style='Atlas.Horizontal.TProgressbar')
+        self.meter.pack(fill='x',padx=28,pady=3)
+        self.speech_backend=tk.StringVar(value='음성 엔진 준비 중')
+        self.speech_stats=tk.StringVar(value='아직 인식 시간 측정 전')
+        label(left,textvariable=self.speech_backend,fg=muted,font=('Segoe UI',10)).pack(pady=(7,0))
+        label(left,textvariable=self.speech_stats,fg=muted,font=('맑은 고딕',9),wraplength=330).pack(pady=3)
+        controls=tk.Frame(left,bg=panel);controls.pack(pady=10)
+        button(controls,'직접 호출',self.manual,primary=True).pack(side='left',padx=4)
+        self.pause_button=button(controls,'마이크 끄기',self.toggle_pause);self.pause_button.pack(side='left',padx=4)
+        button(controls,'숨기기',self.hide).pack(side='left',padx=4)
+        settings=tk.Frame(left,bg=panel);settings.pack(fill='x',padx=18,pady=(4,12))
+        settings.columnconfigure(1,weight=1)
+        label(settings,'마이크').grid(row=0,column=0,sticky='w',pady=4)
+        self.mic=ttk.Combobox(settings,state='readonly',width=20,style='Atlas.TCombobox')
+        self.mic.grid(row=0,column=1,sticky='ew',padx=5,pady=4)
         self.mic.bind('<<ComboboxSelected>>',self.mic_selected)
-        tk.Button(settings,text='새로 고침',command=self.refresh_mics).grid(row=0,column=3)
+        button(settings,'갱신',self.refresh_mics).grid(row=0,column=2)
         self.refresh_mics()
-        tk.Label(settings,text='입력 신호',bg='#0b1524',fg='white').grid(row=1,column=0,sticky='w')
-        self.meter=ttk.Progressbar(settings,maximum=100);self.meter.grid(row=1,column=1,columnspan=3,sticky='ew',padx=5,pady=2)
-        tk.Label(settings,text='감도',bg='#0b1524',fg='white').grid(row=2,column=0,sticky='w')
-        self.sense=ttk.Combobox(settings,state='readonly',values=['낮음','보통','높음'],width=10);self.sense.grid(row=2,column=1,sticky='w',padx=5)
+        label(settings,'감도').grid(row=1,column=0,sticky='w',pady=4)
+        self.sense=ttk.Combobox(settings,state='readonly',values=['낮음','보통','높음'],width=12,style='Atlas.TCombobox')
+        self.sense.grid(row=1,column=1,sticky='ew',padx=5,pady=4)
         self.sense.current(max(0,min(2,int(config().get('sensitivity',3))-1)))
         self.sense.bind('<<ComboboxSelected>>',lambda e:self.change_setting(sensitivity=self.sense.current()+1))
-        tk.Label(settings,text='날씨 도시',bg='#0b1524',fg='white').grid(row=2,column=2,sticky='e')
-        self.city=ttk.Combobox(settings,state='readonly',values=sorted(CITIES),width=9); self.city.grid(row=2,column=3,pady=3)
-        self.city.set(config().get('city','부산')); self.city.bind('<<ComboboxSelected>>',lambda e:self.change_setting(city=self.city.get()))
-        tk.Label(settings,text='인식 모드',bg='#0b1524',fg='white').grid(row=3,column=0,sticky='w')
-        self.speech=ttk.Combobox(settings,state='readonly',values=['고속','균형','정밀'],width=10)
-        self.speech.grid(row=3,column=1,sticky='w',padx=5,pady=2)
-        modes=['fast','balanced','precise']
-        selected=config().get('speech_mode','balanced')
+        label(settings,'인식 모드').grid(row=2,column=0,sticky='w',pady=4)
+        self.speech=ttk.Combobox(settings,state='readonly',values=['고속','균형','정밀'],width=12,style='Atlas.TCombobox')
+        self.speech.grid(row=2,column=1,sticky='ew',padx=5,pady=4)
+        modes=['fast','balanced','precise'];selected=config().get('speech_mode','balanced')
         self.speech.current(modes.index(selected) if selected in modes else 1)
         self.speech.bind('<<ComboboxSelected>>',lambda e:self.change_setting(speech_mode=modes[self.speech.current()]))
-        tk.Label(settings,text='처리 장치',bg='#0b1524',fg='white').grid(row=3,column=2,sticky='e')
-        self.accel=ttk.Combobox(settings,state='readonly',values=['CPU','GPU 자동'],width=10)
-        self.accel.grid(row=3,column=3,pady=2)
+        label(settings,'처리 장치').grid(row=3,column=0,sticky='w',pady=4)
+        self.accel=ttk.Combobox(settings,state='readonly',values=['CPU','GPU 자동'],width=12,style='Atlas.TCombobox')
+        self.accel.grid(row=3,column=1,sticky='ew',padx=5,pady=4)
         self.accel.current(1 if config().get('speech_acceleration')=='auto' else 0)
         self.accel.bind('<<ComboboxSelected>>',self.acceleration_selected)
-        self.speech_backend=tk.StringVar(value='음성 엔진 준비 중')
-        tk.Label(settings,textvariable=self.speech_backend,bg='#0b1524',fg='#92aabd',anchor='w').grid(row=5,column=0,columnspan=4,sticky='ew',pady=2)
-        self.speech_stats=tk.StringVar(value='마지막 인식: 아직 측정되지 않음')
-        tk.Label(settings,textvariable=self.speech_stats,bg='#0b1524',fg='#92aabd',anchor='w').grid(row=4,column=0,columnspan=4,sticky='ew',pady=3)
-        settings.columnconfigure(1,weight=1)
-        typedrow=tk.Frame(root,bg='#0b1524'); typedrow.pack(fill='x',padx=24,pady=5)
-        self.input=tk.Entry(typedrow,font=('맑은 고딕',11));self.input.pack(side='left',fill='x',expand=True)
+        button(settings,'음성 모델',self.speech_model_settings).grid(row=3,column=2)
+        label(right,'02   /   COMMAND & RESPONSE',fg=muted,font=('Segoe UI',10,'bold')).pack(anchor='w',padx=18,pady=(15,12))
+        self.heard=tk.StringVar(value='아틀라스라고 불러 보세요.')
+        self.answer=tk.StringVar(value='음성 또는 텍스트로 명령할 수 있습니다.')
+        for title,var in [('YOU  /  인식한 말',self.heard),('ATLAS  /  응답',self.answer)]:
+            label(right,title,fg=cyan if title.startswith('ATLAS') else muted,font=('Segoe UI',10,'bold')).pack(anchor='w',padx=18,pady=(5,3))
+            box=tk.Message(right,textvariable=var,width=300,bg='#17273b',fg='#e5eff8',font=('맑은 고딕',11),padx=12,pady=12,anchor='nw',justify='left')
+            box.pack(fill='x',padx=18,pady=(0,10))
+            box.bind('<Configure>',lambda e,w=box:w.configure(width=max(160,e.width-24)))
+        actions=tk.Frame(right,bg=panel);actions.pack(fill='x',padx=18,pady=8)
+        button(actions,'AI 대화 설정',self.ai_settings).pack(side='left')
+        self.reference_url=''
+        self.source_button=button(actions,'자료 출처',self.open_reference_source,state='disabled')
+        self.source_button.pack(side='left',padx=6)
+        location=tk.Frame(right,bg=panel);location.pack(anchor='w',padx=18,pady=4)
+        label(location,'날씨 도시').pack(side='left',padx=(0,8))
+        self.city=ttk.Combobox(location,state='readonly',values=sorted(CITIES),width=11,style='Atlas.TCombobox')
+        self.city.pack(side='left');self.city.set(config().get('city','부산'))
+        self.city.bind('<<ComboboxSelected>>',lambda e:self.change_setting(city=self.city.get()))
+        typedrow=tk.Frame(right,bg=panel);typedrow.pack(fill='x',padx=18,pady=(8,12),side='bottom')
+        self.input=tk.Entry(typedrow,font=('맑은 고딕',11),bg='#192c42',fg='white',insertbackground=cyan,relief='flat',bd=6)
+        self.input.pack(side='left',fill='x',expand=True)
         self.input.bind('<Return>',lambda e:self.send_text())
-        tk.Button(typedrow,text='명령 보내기',command=self.send_text).pack(side='left',padx=5)
-        tk.Label(root,textvariable=self.notice,bg='#0b1524',fg='#b8cad9',font=('맑은 고딕',9),wraplength=505).pack(pady=5)
+        button(typedrow,'전송',self.send_text,primary=True).pack(side='left',padx=(8,0))
+        self.notice=tk.StringVar(value='LOCAL MODE  ·  음성은 PC에서 처리됩니다. 온라인 요청에 필요한 검색어 또는 도시 좌표만 외부로 전송됩니다.')
+        label(root,textvariable=self.notice,bg=bg,fg=muted,font=('맑은 고딕',9),wraplength=820,justify='left').pack(fill='x',padx=22,pady=(0,12))
+        self.orb_level=0
+        self.orb_phase=0
+        self.orb_tick()
         self.make_tray()
         threading.Thread(target=self.worker.run,daemon=True).start()
         root.after(100,self.poll)
         root.after(3000,lambda:self.check_update(False))
         if '--minimized' in sys.argv or '--hidden' in sys.argv:
             root.iconify()
+
+    def draw_orb(self):
+        if not hasattr(self,'orb'): return
+        c=self.orb
+        w=max(1,c.winfo_width()); h=max(1,c.winfo_height())
+        x=w/2;y=h/2
+        c.delete('all')
+        color='#53677d' if self.worker.paused.is_set() else '#63e6ff'
+        phase=getattr(self,'orb_phase',0)
+        level=getattr(self,'orb_level',0)
+        for radius,col in ((89,'#233b54'),(76,'#2d526b'),(58,'#233b54')):
+            c.create_oval(x-radius,y-radius,x+radius,y+radius,outline=col,width=1)
+        c.create_arc(x-83,y-83,x+83,y+83,start=phase,extent=105,style='arc',outline=color,width=3)
+        c.create_arc(x-83,y-83,x+83,y+83,start=phase+180,extent=48,style='arc',outline=color,width=2)
+        r=43+min(12,level/8)
+        c.create_oval(x-r,y-r,x+r,y+r,fill='#142b40',outline=color,width=2)
+        for i,factor in enumerate((.45,.8,1,.6,.35)):
+            bar=6+min(28,level*factor/3)
+            px=x+(i-2)*12
+            c.create_line(px,y-bar/2,px,y+bar/2,fill=color,width=4,capstyle='round')
+
+    def orb_tick(self):
+        if self.closed:return
+        if self.root.state()!='iconic':
+            self.orb_phase=(self.orb_phase+3)%360
+            self.orb_level=max(0,self.orb_level*.85)
+            self.draw_orb()
+        self.root.after(120,self.orb_tick)
+
+    def speech_model_settings(self):
+        self.cancel_auto_hide()
+        if self.speech_download_busy:
+            messagebox.showinfo('ATLAS','음성 모델 다운로드 중입니다.',parent=self.root)
+            return
+        dialog=tk.Toplevel(self.root);dialog.title('ATLAS · 음성 인식 모델')
+        dialog.transient(self.root);dialog.grab_set()
+        dialog.geometry('470x290')
+        tk.Label(dialog,text='음성 인식 모델 선택',font=('맑은 고딕',14,'bold')).pack(pady=10)
+        tk.Label(dialog,text='base: 빠른 처리 / small: 기본 균형 / medium: 더 큰 모델\nmedium은 PC 사양에 따라 느릴 수 있고 추가 다운로드가 필요합니다.\n음성 녹음은 외부로 전송하지 않습니다.',justify='left').pack(pady=8)
+        selected=tk.StringVar(value=config().get('speech_model','small'))
+        ttk.Combobox(dialog,textvariable=selected,values=('base','small','medium'),state='readonly').pack(pady=6)
+        def save():
+            if selected.get() not in ('base','small','medium'):return
+            self.change_setting(speech_model=selected.get())
+            self.notice.set('음성 모델 설정 저장. 모델 준비 후 완전 종료하고 다시 실행하세요.')
+            dialog.destroy()
+        def download():
+            model=selected.get()
+            if model not in ('base','small','medium'):return
+            if not messagebox.askyesno('모델 다운로드',f'{model} 음성 모델을 공식 모델 저장소에서 내려받을까요? 저장 공간과 인터넷이 필요합니다.',parent=dialog):return
+            dialog.destroy()
+            self.speech_download_busy=True
+            self.notice.set('음성 모델 다운로드 중…')
+            def task():
+                try:
+                    from faster_whisper.utils import download_model
+                    download_model(model,cache_dir=str(BASE/'models'))
+                    self.events.put(('speech_download_result',(True,model)))
+                except Exception:
+                    logging.exception('Speech model download failed')
+                    self.events.put(('speech_download_result',(False,model)))
+            threading.Thread(target=task,daemon=True).start()
+        row=tk.Frame(dialog);row.pack(pady=10)
+        tk.Button(row,text='선택 모델 다운로드',command=download).pack(side='left',padx=5)
+        tk.Button(row,text='설정 저장',command=save).pack(side='left',padx=5)
 
     def memory_manage(self):
         self.cancel_auto_hide()
@@ -974,9 +1090,18 @@ class UI:
                     self.state.set(text)
                     if text in ('마이크 꺼짐','말하는 중','생각하는 중','날씨 조회 중'): self.meter['value']=0
                     self.pause_button.config(text='마이크 켜기' if self.worker.paused.is_set() else '마이크 끄기')
-                elif kind=='level': self.meter['value']=text
+                elif kind=='level':
+                    self.meter['value']=text
+                    self.orb_level=text
                 elif kind=='speech_stats': self.speech_stats.set(text)
                 elif kind=='speech_backend': self.speech_backend.set(text)
+                elif kind=='speech_download_result':
+                    self.speech_download_busy=False
+                    ok,model=text
+                    if ok:
+                        self.change_setting(speech_model=model)
+                        self.notice.set(model+' 모델 준비 완료. 완전 종료 후 다시 실행하면 적용됩니다.')
+                    else: self.notice.set('음성 모델 다운로드 실패. 인터넷과 저장 공간을 확인하세요.')
                 elif kind in ('heard','wake_heard'): self.heard.set(text)
                 elif kind=='answer': self.answer.set(text[:650])
                 elif kind=='notice': self.notice.set(text)
