@@ -139,12 +139,12 @@ class Assistant:
             status,name,choices='failed',app,[]
         self.emit('app_result',(status,name))
         if status=='running':
-            self.say(f'{name}의 실행 중인 프로세스를 확인했습니다.')
+            self.say(f'네. {name}이 실행 중입니다.')
         elif status=='requested':
-            self.say(f'{name} 실행을 요청했습니다. 아직 시작 완료는 확인하지 못했습니다.')
+            self.say(f'{name}을 열고 있어요. 실행이 완료됐는지는 아직 확인하지 못했습니다.')
         elif status=='missing':
             if choices: self.emit('app_suggestions',choices)
-            self.say(f'{name} 앱을 찾지 못했습니다. 앱 목록에서 직접 선택하거나 다시 확인해 주세요.')
+            self.say(f'{name}을 찾지 못했어요. 앱 이름을 다시 말씀해 주세요. 설정의 앱 목록에서도 찾을 수 있습니다.')
         elif status=='blocked':
             self.say('시스템 관리 도구는 실행하지 않습니다.')
         else:
@@ -323,12 +323,18 @@ class Assistant:
         result = ' '.join(seg.text.strip() for seg in segments
                           if speech_segment_usable(seg.no_speech_prob, seg.avg_logprob, mode)).strip()
         # One bounded retry for a real command only; no repeated wake decoding.
-        if not result and not standby and len(wave) >= 4800 and not self.stop.is_set() and not self.paused.is_set():
-            if mode['command_beam'] < 5 and any(seg.no_speech_prob < .65 for seg in segments):
-                retry = dict(options,beam_size=5,vad_filter=False)
-                segments = decode(retry)
-                result = ' '.join(seg.text.strip() for seg in segments
+        ambiguous=chrome_voice_intent(result)=='confirm'
+        if (not result or ambiguous) and not standby and len(wave) >= 4800 and not self.stop.is_set() and not self.paused.is_set():
+            if any(seg.no_speech_prob < .65 for seg in segments):
+                retry = dict(options,beam_size=5,vad_filter=False,hotwords='크롬 Chrome 구글 크롬' if ambiguous else options.get('hotwords'))
+                alternate = decode(retry)
+                candidate = ' '.join(seg.text.strip() for seg in alternate
                                   if speech_segment_usable(seg.no_speech_prob, seg.avg_logprob, mode)).strip()
+                # Do not turn an ambiguous word into an automatic app launch.
+                if not result and candidate:
+                    result=candidate
+                elif ambiguous and chrome_voice_intent(candidate)=='open':
+                    self.emit('notice','크롬과 비슷한 발음이 감지되었습니다. 명령 확인을 사용합니다.')
         done = time.monotonic()
         last = getattr(self,'last_voice',None)
         endpoint = max(0,started-last) if last is not None else 0
@@ -609,7 +615,16 @@ class Assistant:
                                 self.execute(command,voice=True)
                                 if chrome_voice_intent(command)=='confirm': break
                     else:
-                        self.say('다시 불러 주세요.')
+                        self.say('잘 듣지 못했어요. 다시 한번 말씀해 주세요.')
+                        if not self.paused.is_set() and not self.stop.is_set() and not self.reset_mic.is_set() and self.typed.empty():
+                            self.emit('state','듣는 중 · 다시 말씀해 주세요')
+                            retry_command=self.transcribe(self.capture(timeout=6))
+                            if retry_command and not self.paused.is_set() and not self.stop.is_set() and not self.reset_mic.is_set() and self.typed.empty():
+                                repeated=wake_command(retry_command)
+                                retry_command=retry_command if repeated is None else repeated
+                                if retry_command:
+                                    self.emit('heard',retry_command)
+                                    self.execute(retry_command,voice=True)
                     time.sleep(.15)
                     finished = True
                 except sd.PortAudioError:
@@ -653,8 +668,8 @@ class UI:
         root.bind_all('<ButtonPress>', self.cancel_auto_hide, add='+')
         root.bind_all('<KeyPress>', self.cancel_auto_hide, add='+')
         root.title('ATLAS | Voice Console')
-        root.geometry('880x580')
-        root.minsize(740,500)
+        root.geometry('440x490')
+        root.minsize(360,420)
         root.configure(bg='#080f1c')
         root.protocol('WM_DELETE_WINDOW',self.hide)
         bg='#080f1c'; panel='#111e30'; edge='#233b54'; cyan='#63e6ff'; muted='#94a8be'
@@ -670,67 +685,26 @@ class UI:
             return tk.Button(parent,text=text,command=action,bg=cyan if primary else '#1b2e45',fg=bg if primary else '#e5eff8',activebackground='#a5f3ff' if primary else '#304b67',activeforeground=bg if primary else 'white',disabledforeground='#64778c',relief='flat',bd=0,padx=12,pady=8,font=('맑은 고딕',10,'bold' if primary else 'normal'),cursor='hand2',**kw)
         header=tk.Frame(root,bg=bg);header.pack(fill='x',padx=22,pady=(17,10))
         label(header,'A T L A S',bg=bg,fg=cyan,font=('Segoe UI',23,'bold')).pack(side='left')
-        label(header,'VOICE CONSOLE   /   '+VERSION,bg=bg,fg=muted,font=('Segoe UI',10)).pack(side='left',padx=16)
+        label(header,VERSION,bg=bg,fg=muted,font=('Segoe UI',9)).pack(side='left',padx=10)
         button(header,'설정',self.show_settings).pack(side='right')
-        body=tk.Frame(root,bg=bg);body.pack(fill='both',expand=True,padx=22,pady=(0,10))
-        body.columnconfigure(0,weight=5,minsize=320);body.columnconfigure(1,weight=4,minsize=330);body.rowconfigure(0,weight=1)
+        body=tk.Frame(root,bg=bg);body.pack(fill='both',expand=True,padx=18,pady=(0,16))
         left=tk.Frame(body,bg=panel,highlightbackground=edge,highlightthickness=1)
-        left.grid(row=0,column=0,sticky='nsew',padx=(0,9))
-        right=tk.Frame(body,bg=panel,highlightbackground=edge,highlightthickness=1)
-        right.grid(row=0,column=1,sticky='nsew',padx=(9,0))
-        label(left,'01   /   VOICE LINK',fg=muted,font=('Segoe UI',10,'bold')).pack(anchor='w',padx=18,pady=(15,0))
-        self.orb=tk.Canvas(left,width=320,height=244,bg=panel,highlightthickness=0)
-        self.orb.pack(pady=(8,0),fill='both',expand=True)
+        left.pack(fill='both',expand=True)
+        label(left,'VOICE LINK',fg=muted,font=('Segoe UI',11,'bold')).pack(pady=(13,0))
+        self.orb=tk.Canvas(left,width=300,height=250,bg=panel,highlightthickness=0)
+        self.orb.pack(pady=(4,0),fill='both',expand=True)
         self.orb.bind('<Configure>',lambda e:self.draw_orb())
         self.state=tk.StringVar(value='시작 중')
-        label(left,fg=cyan,font=('맑은 고딕',13,'bold'),textvariable=self.state,wraplength=340).pack(padx=12,pady=(0,8))
+        label(left,fg=cyan,font=('맑은 고딕',13,'bold'),textvariable=self.state,wraplength=320).pack(padx=12,pady=(0,8))
         self.meter=ttk.Progressbar(left,maximum=100,style='Atlas.Horizontal.TProgressbar')
-        self.meter.pack(fill='x',padx=28,pady=3)
+        self.meter.pack(fill='x',padx=42,pady=3)
         self.speech_backend=tk.StringVar(value='음성 엔진 준비 중')
         self.speech_stats=tk.StringVar(value='아직 인식 시간 측정 전')
-        controls=tk.Frame(left,bg=panel);controls.pack(pady=10)
-        button(controls,'직접 호출',self.manual,primary=True).pack(side='left',padx=4)
-        self.pause_button=button(controls,'마이크 끄기',self.toggle_pause);self.pause_button.pack(side='left',padx=4)
-        button(controls,'숨기기',self.hide).pack(side='left',padx=4)
-        label(right,'02   /   COMMAND & RESPONSE',fg=muted,font=('Segoe UI',10,'bold')).pack(anchor='w',padx=18,pady=(15,12))
-        self.heard=tk.StringVar(value='아틀라스라고 불러 보세요.')
-        self.answer=tk.StringVar(value='음성 또는 텍스트로 명령할 수 있습니다.')
-        for title,var,height in [('YOU  /  인식한 말',self.heard,3),('ATLAS  /  응답',self.answer,6)]:
-            label(right,title,fg=cyan if title.startswith('ATLAS') else muted,font=('Segoe UI',10,'bold')).pack(anchor='w',padx=18,pady=(5,3))
-            card=tk.Frame(right,bg='#17273b')
-            card.pack(fill='both' if height==6 else 'x',expand=(height==6),padx=18,pady=(0,8))
-            box=tk.Text(card,height=height,wrap='word',bg='#17273b',fg='#e5eff8',font=('맑은 고딕',11),padx=12,pady=8,relief='flat',bd=0)
-            bar=ttk.Scrollbar(card,orient='vertical',command=box.yview)
-            box.configure(yscrollcommand=bar.set)
-            bar.pack(side='right',fill='y')
-            box.pack(side='left',fill='both',expand=True)
-            def refresh_text(*args,widget=box,value=var):
-                widget.configure(state='normal')
-                widget.delete('1.0','end')
-                widget.insert('1.0',value.get())
-                widget.configure(state='disabled')
-            var.trace_add('write',refresh_text)
-            refresh_text()
-        self.context_actions=tk.Frame(right,bg=panel)
-        self.reference_url=''
-        self.source_button=button(self.context_actions,'자료 출처',self.open_reference_source)
-        self.appbar=tk.Frame(self.context_actions,bg=panel)
-        appbuttons=tk.Frame(self.appbar,bg=panel);appbuttons.pack(fill='x')
-        button(appbuttons,'앱 목록',lambda:self.app_picker([])).pack(side='left')
-        button(appbuttons,'재확인',lambda:self.worker.typed.put('실행 확인')).pack(side='left',padx=4)
-        button(appbuttons,'재실행',lambda:self.worker.typed.put('다시 실행')).pack(side='left')
-        self.app_indicator=tk.StringVar(value='')
-        label(self.appbar,textvariable=self.app_indicator,fg=cyan,font=('맑은 고딕',9),wraplength=300).pack(anchor='w',pady=3)
-        self.appbar.pack_forget()
-        self.context_actions.pack_forget()
-        typedrow=tk.Frame(right,bg=panel);typedrow.pack(fill='x',padx=18,pady=(8,12),side='bottom')
-        self.typedrow=typedrow
-        self.input=tk.Entry(typedrow,font=('맑은 고딕',11),bg='#192c42',fg='white',insertbackground=cyan,relief='flat',bd=6)
-        self.input.pack(side='left',fill='x',expand=True)
-        self.input.bind('<Return>',lambda e:self.send_text())
-        button(typedrow,'전송',self.send_text,primary=True).pack(side='left',padx=(8,0))
-        self.notice=tk.StringVar(value='LOCAL MODE  ·  음성은 PC에서 처리됩니다. 온라인 요청에 필요한 검색어 또는 도시 좌표만 외부로 전송됩니다.')
-        label(root,textvariable=self.notice,bg=bg,fg=muted,font=('맑은 고딕',9),wraplength=820,justify='left').pack(fill='x',padx=22,pady=(0,12))
+        controls=tk.Frame(left,bg=panel);controls.pack(pady=(13,16))
+        button(controls,'호출',self.manual,primary=True).pack(side='left',padx=3)
+        self.pause_button=button(controls,'마이크 끄기',self.toggle_pause);self.pause_button.pack(side='left',padx=3)
+        button(controls,'숨기기',self.hide).pack(side='left',padx=3)
+        self.notice=tk.StringVar(value='LOCAL MODE · 음성은 PC 내부에서 처리됩니다.')
         self.build_settings(label,button)
         self.orb_level=0
         self.orb_phase=0
@@ -748,8 +722,8 @@ class UI:
         win.withdraw()
         self.settings_window=win
         win.title('ATLAS | Control Center')
-        win.geometry('660x540')
-        win.minsize(600,500)
+        win.geometry('680x620')
+        win.minsize(620,560)
         win.configure(bg=bg)
         win.transient(self.root)
         win.protocol('WM_DELETE_WINDOW',self.close_settings)
@@ -766,7 +740,8 @@ class UI:
         general=tk.Frame(tabs,bg=panel)
         tools=tk.Frame(tabs,bg=panel)
         system=tk.Frame(tabs,bg=panel)
-        for page,title_text in ((audio,'음성'),(general,'일반'),(tools,'기능'),(system,'시스템')):
+        diagnostics=tk.Frame(tabs,bg=panel)
+        for page,title_text in ((audio,'음성'),(general,'일반'),(tools,'기능'),(system,'시스템'),(diagnostics,'진단')):
             tabs.add(page,text=title_text)
         label(audio,'음성 인식 및 출력',fg=cyan,font=('맑은 고딕',13,'bold')).pack(anchor='w',padx=16,pady=(14,4))
         settings=tk.Frame(audio,bg=panel);settings.pack(fill='x',padx=16,pady=(8,12))
@@ -814,6 +789,43 @@ class UI:
         label(system,'업데이트 및 실행',fg=cyan,font=('맑은 고딕',13,'bold')).pack(anchor='w',padx=16,pady=14)
         for text,action in (('업데이트 확인',lambda:self.check_update(True)),('업데이트 배포처 설정',self.set_update_repo),('로그인 시 자동 실행 켜기',lambda:self.startup(True)),('자동 실행 끄기',lambda:self.startup(False)),('완전 종료',self.request_quit)):
             button(system,text,action).pack(fill='x',padx=16,pady=4)
+        label(diagnostics,'최근 명령 · 응답 확인 (저장하지 않음)',fg=cyan,font=('맑은 고딕',12,'bold')).pack(anchor='w',padx=18,pady=(12,4))
+        self.heard=tk.StringVar(value='아틀라스라고 불러 보세요.')
+        self.answer=tk.StringVar(value='음성 또는 텍스트로 명령할 수 있습니다.')
+        for title,var,height in [('YOU  /  인식한 말',self.heard,3),('ATLAS  /  응답',self.answer,4)]:
+            label(diagnostics,title,fg=cyan if title.startswith('ATLAS') else muted,font=('Segoe UI',10,'bold')).pack(anchor='w',padx=18,pady=(5,3))
+            card=tk.Frame(diagnostics,bg='#17273b')
+            card.pack(fill='both' if height==4 else 'x',expand=(height==4),padx=18,pady=(0,8))
+            box=tk.Text(card,height=height,wrap='word',bg='#17273b',fg='#e5eff8',font=('맑은 고딕',11),padx=12,pady=8,relief='flat',bd=0)
+            bar=ttk.Scrollbar(card,orient='vertical',command=box.yview)
+            box.configure(yscrollcommand=bar.set)
+            bar.pack(side='right',fill='y')
+            box.pack(side='left',fill='both',expand=True)
+            def refresh_text(*args,widget=box,value=var):
+                widget.configure(state='normal')
+                widget.delete('1.0','end')
+                widget.insert('1.0',value.get())
+                widget.configure(state='disabled')
+            var.trace_add('write',refresh_text)
+            refresh_text()
+        self.context_actions=tk.Frame(diagnostics,bg=panel)
+        self.reference_url=''
+        self.source_button=button(self.context_actions,'자료 출처',self.open_reference_source)
+        self.appbar=tk.Frame(self.context_actions,bg=panel)
+        appbuttons=tk.Frame(self.appbar,bg=panel);appbuttons.pack(fill='x')
+        button(appbuttons,'앱 목록',lambda:self.app_picker([])).pack(side='left')
+        button(appbuttons,'재확인',lambda:self.worker.typed.put('실행 확인')).pack(side='left',padx=4)
+        button(appbuttons,'재실행',lambda:self.worker.typed.put('다시 실행')).pack(side='left')
+        self.app_indicator=tk.StringVar(value='')
+        label(self.appbar,textvariable=self.app_indicator,fg=cyan,font=('맑은 고딕',9),wraplength=300).pack(anchor='w',pady=3)
+        self.appbar.pack_forget()
+        self.context_actions.pack_forget()
+        typedrow=tk.Frame(diagnostics,bg=panel);typedrow.pack(fill='x',padx=18,pady=(8,12),side='bottom')
+        self.typedrow=typedrow
+        self.input=tk.Entry(typedrow,font=('맑은 고딕',11),bg='#192c42',fg='white',insertbackground=cyan,relief='flat',bd=6)
+        self.input.pack(side='left',fill='x',expand=True)
+        self.input.bind('<Return>',lambda e:self.send_text())
+        button(typedrow,'전송',self.send_text,primary=True).pack(side='left',padx=(8,0))
         footer=tk.Frame(win,bg=bg);footer.pack(fill='x',padx=18,pady=(0,12))
         button(footer,'닫기',self.close_settings,primary=True).pack(side='right')
         label(footer,textvariable=self.notice,bg=bg,fg=muted,wraplength=460,justify='left',font=('맑은 고딕',9)).pack(side='left',fill='x',expand=True,padx=(0,8))
@@ -858,7 +870,7 @@ class UI:
         thinking=any(t in state for t in ('생각','조회','확인 중'))
         color='#53677d' if paused else '#a78bfa' if thinking else '#66efff' if active else '#37b8e3' if '말하는 중' in state else '#4e91b6'
         phase=getattr(self,'orb_phase',0);level=getattr(self,'orb_level',0)
-        scale=max(.25,min(1,(min(w,h)-8)/230))
+        scale=max(.25,min(1.35,(min(w,h)-8)/230))
         def ring(r):
             r*=scale;return x-r,y-r,x+r,y+r
         for i in range(0,360,6):
@@ -879,7 +891,7 @@ class UI:
             if not active: amp*=.55
             px=x+(i-6)*6*scale
             c.create_line(px,y-amp*scale,px,y+amp*scale,fill=color,width=2,capstyle='round')
-        c.create_text(x,y+63*scale,text='OFFLINE' if paused else 'PROCESSING' if thinking else 'LISTENING' if active else 'VOICE LINK',fill=color,font=('Segoe UI',8,'bold'))
+        c.create_text(x,y+63*scale,text='OFFLINE' if paused else 'PROCESSING' if thinking else 'LISTENING' if active else 'SPEAKING' if '말하는 중' in state else 'STANDBY',fill=color,font=('Segoe UI',8,'bold'))
 
     def orb_tick(self):
         if self.closed:return
