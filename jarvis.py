@@ -18,11 +18,12 @@ from collections import deque
 
 from jarvis_version import VERSION
 import jarvis_updater
-from jarvis_core import wake_command, classify, local_ai, normalize, speech_mode, speech_segment_usable, correct_app, extra_command, AI_MODELS, selected_ai_model, installed_ai_models, pull_ai_model
+from jarvis_core import wake_command, classify, local_ai, normalize, speech_mode, speech_segment_usable, correct_app, extra_command, AI_MODELS, selected_ai_model, installed_ai_models, pull_ai_model, PREFERENCE_OPTIONS, PREFERENCE_LABELS, read_preferences, write_preferences, preference_command
 from jarvis_features import CITIES, weather_request, weather, app_request, open_app, reference_request, reference_lookup, REFERENCE_TOPICS
 
 BASE = Path(__file__).resolve().parent
 CONFIG = BASE / 'settings.json'
+PREFERENCES = BASE / 'preferences.json'
 logging.basicConfig(filename=BASE / 'jarvis-error.log', encoding='utf-8', level=logging.INFO,
                     format='%(asctime)s %(levelname)s %(message)s')
 
@@ -290,6 +291,29 @@ class Assistant:
             self.history.clear()
             self.say('이번 실행의 대화 맥락을 초기화했습니다.')
             return
+        memory = preference_command(text)
+        if memory is not None:
+            kind, value = memory
+            prefs = read_preferences(PREFERENCES)
+            if kind == 'show':
+                summary = ', '.join(PREFERENCE_LABELS[key]+': '+val for key,val in prefs.items())
+                self.say('저장된 설정은 '+summary+'입니다.' if summary else '아직 저장된 개인 설정이 없습니다.')
+                return
+            if kind == 'timer':
+                duration = prefs.get('timer')
+                if not duration:
+                    self.say('기본 공부 타이머가 없습니다. 기억 관리에서 시간을 선택해 주세요.')
+                    self.emit('memory_manage','')
+                    return
+                text = duration+' 타이머 설정해 줘'
+                k = normalize(text)
+            elif kind == 'unsupported':
+                self.say('기억 기능은 관심 과목, 설명 방식, 공부 타이머 설정만 저장합니다. 다른 개인정보나 대화는 저장하지 않습니다.')
+                return
+            else:
+                self.emit('memory_'+kind, value)
+                self.say('화면에서 내용을 확인하고 승인해 주세요.')
+                return
         if k in ('인터넷검색도움말','온라인검색도움말','검색가능한주제','백과사전주제'):
             self.emit('reference_help','')
             self.say('학습 주제의 온라인 백과사전을 조회할 수 있습니다. 예를 들어 광합성 검색해서 알려 줘라고 말해 보세요.')
@@ -399,7 +423,7 @@ class Assistant:
                 if model not in installed_ai_models():
                     self.say('선택한 AI 모델이 없습니다. 화면의 AI 대화 설정에서 모델을 준비해 주세요.')
                     return
-                reply = local_ai(value, model, self.history)
+                reply = local_ai(value, model, self.history, read_preferences(PREFERENCES))
                 if not self.stop.is_set() and config().get('ai_enabled', False) and not self.history_reset.is_set():
                     self.say(reply)
                 else:
@@ -484,7 +508,8 @@ class Assistant:
                             for _ in range(2):
                                 if (self.paused.is_set() or self.stop.is_set() or self.reset_mic.is_set()
                                         or not self.typed.empty() or classify(command)[0] in ('sleep','pause')
-                                        or '업데이트' in normalize(command)):
+                                        or '업데이트' in normalize(command)
+                                        or preference_command(command) is not None):
                                     break
                                 self.emit('state','추가 명령 대기 · 6초')
                                 nxt = self.transcribe(self.capture(timeout=6))
@@ -561,6 +586,7 @@ class UI:
         menu.add_checkbutton(label='명령 후 자동 숨기기 (10초)',variable=self.auto_hide_enabled,command=self.save_auto_hide)
         menu.add_checkbutton(label='연속 명령 듣기 (최대 2회)',variable=self.followup_enabled,command=lambda:self.change_setting(followup=bool(self.followup_enabled.get())))
         menu.add_checkbutton(label='호출 시 음성 인사 (느려질 수 있음)',variable=self.spoken_wake,command=lambda:self.change_setting(spoken_wake=bool(self.spoken_wake.get())))
+        menu.add_command(label='기억 관리',command=self.memory_manage)
         menu.add_command(label='온라인 학습 검색 도움말',command=self.reference_help)
         menu.add_separator()
         menu.add_command(label='완전 종료',command=self.request_quit)
@@ -620,6 +646,74 @@ class UI:
         root.after(3000,lambda:self.check_update(False))
         if '--minimized' in sys.argv or '--hidden' in sys.argv:
             root.iconify()
+
+    def memory_manage(self):
+        self.cancel_auto_hide()
+        self.root.deiconify()
+        self.root.lift()
+        dialog=tk.Toplevel(self.root)
+        dialog.title('ATLAS · 기억 관리')
+        dialog.transient(self.root)
+        dialog.grab_set()
+        dialog.geometry('470x330')
+        tk.Label(dialog,text='나의 학습 설정',font=('맑은 고딕',14,'bold')).pack(pady=10)
+        tk.Label(dialog,text='직접 선택한 설정만 이 PC에 저장합니다.\n음성 녹음이나 대화 전문은 저장하지 않습니다.\n선택하지 않은 항목은 기억하지 않습니다.',justify='left').pack(pady=5)
+        panel=tk.Frame(dialog)
+        panel.pack(pady=5)
+        prefs=read_preferences(PREFERENCES)
+        fields={}
+        for row,(key,choices) in enumerate(PREFERENCE_OPTIONS.items()):
+            tk.Label(panel,text=PREFERENCE_LABELS[key]).grid(row=row,column=0,sticky='w',padx=6,pady=3)
+            v=tk.StringVar(value=prefs.get(key,'미설정'))
+            fields[key]=v
+            ttk.Combobox(panel,textvariable=v,values=('미설정',)+choices,state='readonly',width=20).grid(row=row,column=1,pady=3)
+        def save():
+            try:
+                write_preferences(PREFERENCES,{key:v.get() for key,v in fields.items()})
+                self.worker.history_reset.set()
+                self.notice.set('개인 설정 저장 완료. 다음 AI 답변부터 적용합니다.')
+                dialog.destroy()
+            except OSError:
+                messagebox.showerror('ATLAS','기억 설정을 저장하지 못했습니다.',parent=dialog)
+        def clear():
+            if self.memory_clear(parent=dialog):
+                for v in fields.values(): v.set('미설정')
+        row=tk.Frame(dialog); row.pack(pady=10)
+        tk.Button(row,text='저장',command=save).pack(side='left',padx=4)
+        tk.Button(row,text='전체 삭제',command=clear).pack(side='left',padx=4)
+        tk.Button(row,text='취소',command=dialog.destroy).pack(side='left',padx=4)
+
+    def memory_clear(self,parent=None):
+        self.cancel_auto_hide()
+        self.root.deiconify()
+        if not messagebox.askyesno('기억 삭제','저장된 학습 설정을 모두 지우고 현재 AI 대화 맥락도 초기화할까요?',parent=parent or self.root):
+            return False
+        try:
+            write_preferences(PREFERENCES,{})
+            self.worker.history_reset.set()
+            self.notice.set('저장된 개인 설정을 삭제했습니다.')
+            return True
+        except OSError:
+            self.notice.set('기억 설정을 삭제하지 못했습니다.')
+            return False
+
+    def memory_set(self,item):
+        self.cancel_auto_hide()
+        self.root.deiconify()
+        self.root.lift()
+        key,value=item
+        if key not in PREFERENCE_OPTIONS or value not in PREFERENCE_OPTIONS[key]:
+            return
+        if not messagebox.askyesno('기억 저장',f'{PREFERENCE_LABELS[key]}: {value}\\n이 설정을 이 컴퓨터에 기억할까요?',parent=self.root):
+            return
+        try:
+            prefs=read_preferences(PREFERENCES)
+            prefs[key]=value
+            write_preferences(PREFERENCES,prefs)
+            self.worker.history_reset.set()
+            self.notice.set('기억 저장 완료: '+PREFERENCE_LABELS[key]+' · '+value)
+        except OSError:
+            self.notice.set('기억 설정을 저장하지 못했습니다.')
 
     def reference_help(self):
         self.cancel_auto_hide()
@@ -890,6 +984,9 @@ class UI:
                     self.reference_url=text
                     self.source_button.config(state='normal' if text else 'disabled')
                 elif kind=='reference_help': self.reference_help()
+                elif kind=='memory_manage': self.memory_manage()
+                elif kind=='memory_clear': self.memory_clear()
+                elif kind=='memory_set': self.memory_set(text)
                 elif kind=='ai_progress': self.notice.set(text)
                 elif kind=='ai_result':
                     self.ai_busy=False; self.notice.set(text)
