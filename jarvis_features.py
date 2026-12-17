@@ -144,11 +144,23 @@ BLOCK=('powershell','commandprompt','명령프롬프트','registryeditor','레�
 def app_request(text):
     k=normalize(text)
     if k.startswith('아틀라스'): k=k[len('아틀라스'):]
-    # Match the action at the end, with polite fillers only next to it.
-    m=re.fullmatch(r'(.+?)(?:앱|프로그램)?(?:을|를)?(?:좀|조금|한번)?(?:실행시켜(?:줘|주세요)?|실행해(?:줘|주세요|봐)?|실행|열어(?:줘|주세요|봐|줄래)?|켜(?:줘|주세요|봐|줄래)?|시작해(?:줘|주세요)?|띄워(?:줘|주세요)?|틀어(?:줘|주세요)?|실행해줄래|실행해줄수있어|켜줄수있어|열어줄수있어|실행하기|켜기|열기)',k)
-    if m: return m[1]
+    # Destination particles are handled separately from ordinary launch verbs.
+    # In particular, the final 로 in 발로 is part of the game nickname.
+    m=re.fullmatch(r'(.+?)(?:좀|조금|한번)?(?:들어가|접속해|접속|들어가기|접속하기)(?:줘|주세요|봐|줄래|줄수있어)?',k)
+    if m:
+        name=m[1]
+        known=set(ALIASES)|{'유튜브','유투브','구글','네이버','인터넷','브라우저','youtube','google','naver'}
+        if name in known: return name
+        for particle in ('으로','에','로'):
+            if name.endswith(particle) and name[:-len(particle)] in known:
+                return name[:-len(particle)]
+        return name[:-1] if name.endswith('에') else name
     m=re.fullmatch(r'(?:앱|프로그램)(.+?)(?:실행|열기|켜기)',k)
-    return m[1] if m else None
+    if m: return m[1]
+    # Match an affirmative action only at the end of the utterance.
+    m=re.fullmatch(r'(.+?)(?:앱|프로그램)?(?:을|를)?(?:좀|조금|한번)?(?:실행시켜|실행해|실행|열어|켜|시작해|띄워|틀어|실행하기|켜기|열기)(?:줘|주세요|봐|줄래|줄수있어)?',k)
+    if m: return m[1]
+    return None
 
 def blocked(name):
     k=normalize(name)
