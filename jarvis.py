@@ -354,12 +354,12 @@ class Assistant:
             self.emit('app_picker',[])
             self.say('설치된 앱 목록을 화면에서 확인할 수 있습니다.')
             return
-        if k in ('다시실행','다시실행해줘','다시켜줘','앱다시실행','앱다시실행해줘'):
+        if k in ('다시실행','다시실행해줘','다시켜줘','앱다시실행','앱다시실행해줘','다시해줘'):
             if self.last_app:
                 self.request_app(self.last_app)
             else: self.say('다시 실행할 앱 이름을 먼저 알려 주세요.')
             return
-        if k in ('실행확인','실행확인해줘','다시확인해줘','앱실행확인','켜졌어','실행됐어'):
+        if k in ('실행확인','실행확인해줘','다시확인','다시확인해줘','앱실행확인','켜졌어','실행됐어'):
             if not self.last_app:
                 self.say('어떤 앱인지 먼저 알려 주세요.')
                 return
@@ -535,8 +535,10 @@ class Assistant:
                 try: typed = self.typed.get_nowait()
                 except queue.Empty: typed = None
                 if typed is not None:
-                    self.emit('heard',typed)
-                    try: self.execute(typed)
+                    self.emit('heard',typed[1]+' 실행' if isinstance(typed,tuple) else typed)
+                    try:
+                        if isinstance(typed,tuple) and typed[0]=='launch_selected': self.request_app(typed[1])
+                        else: self.execute(typed)
                     except Exception:
                         logging.exception('Typed command failed'); self.say('명령을 처리하지 못했습니다.')
                     continue
@@ -879,7 +881,7 @@ class UI:
             if not index:return
             name=listing.get(index[0])
             if messagebox.askyesno('앱 실행',f'{name} 실행을 요청할까요?',parent=dialog):
-                self.worker.typed.put(name+' 실행해 줘')
+                self.worker.typed.put(('launch_selected',name))
                 dialog.destroy()
         tk.Button(dialog,text='선택 앱 실행',command=launch).pack(pady=8)
 
