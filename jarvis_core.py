@@ -57,7 +57,7 @@ def chrome_voice_intent(text):
     """Handle reported Chrome confusions only in an active voice command."""
     k=normalize(text)
     # A common Korean connective is ambiguous; never launch from it silently.
-    action=r'(?:을|를)?(?:좀|한번)?(?:켜(?:줘|주세요|봐|줄래)?|열어(?:줘|주세요|봐|줄래)?|실행(?:해(?:줘|주세요|봐)?|시켜(?:줘|주세요)?)?|띄워(?:줘|주세요)?|틀어(?:줘|주세요)?)'
+    action=r'(?:(?:을|를)?(?:좀|조금|한번)?(?:켜|열어|실행해|실행시켜|실행|띄워|틀어)(?:줘|주세요|봐|줄래|줄수있어)?|(?:에|으로|로)?(?:좀|조금|한번)?(?:들어가|접속해|접속)(?:줘|주세요|봐|줄래|줄수있어)?)'
     if re.fullmatch(r'그럼(?:'+action+r')?',k):
         return 'confirm'
     if re.fullmatch(r'(?:크롬|구글크롬|그롬|크럼|크름|크로움|chrome)(?:'+action+r')?',k):
