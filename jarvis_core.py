@@ -24,21 +24,27 @@ def wake_command(text):
 
 # Modes tune decoding and pause handling using the installed local speech model.
 SPEECH_MODES = {
-    'fast': {'wake_beam': 2, 'command_beam': 3, 'wake_silence': 5, 'command_silence': 8, 'vad': True, 'prob': .78},
-    'balanced': {'wake_beam': 3, 'command_beam': 5, 'wake_silence': 7, 'command_silence': 13, 'vad': True, 'prob': .80},
-    'precise': {'wake_beam': 5, 'command_beam': 8, 'wake_silence': 9, 'command_silence': 16, 'vad': False, 'prob': .82},
+    # Capture uses 100 ms blocks. Keep a separate pause budget for commands.
+    'fast': {'wake_beam': 1, 'command_beam': 2, 'wake_silence': 4, 'command_silence': 6, 'vad': True, 'prob': .78},
+    'balanced': {'wake_beam': 2, 'command_beam': 3, 'wake_silence': 5, 'command_silence': 8, 'vad': True, 'prob': .80},
+    'precise': {'wake_beam': 3, 'command_beam': 5, 'wake_silence': 7, 'command_silence': 12, 'vad': True, 'prob': .82},
 }
 
 def speech_mode(value):
     return SPEECH_MODES.get(value, SPEECH_MODES['balanced'])
 
+def speech_segment_usable(no_speech_prob, avg_logprob, mode):
+    # Do not discard a confidently decoded short phrase merely due to the
+    # no-speech score. Reject uncertain, likely silent segments instead.
+    return avg_logprob >= -1.6 and (no_speech_prob < mode['prob'] or avg_logprob >= -.55)
+
 # Correct only known app-name confusions, and only when parsed as an app target.
 APP_CORRECTIONS = {
-    '크름':'크롬', '크롬므':'크롬', '구글크름':'구글크롬',
-    '카카오톡크':'카카오톡', '카카오톡앱':'카카오톡',
+    '크름':'크롬', '크롬므':'크롬', '구글크름':'구글크롬', '크로움':'크롬', '구글크롬앱':'구글크롬',
+    '카카오톡크':'카카오톡',
     '디스코트':'디스코드', '디스코르드':'디스코드',
     '엑샐':'엑셀', '파워포인뜨':'파워포인트',
-    '유투브':'유튜브', '스포티파이앱':'스포티파이',
+    '유투브':'유튜브', '유튜부':'유튜브', '스포티파이앱':'스포티파이', '카카오톡앱':'카카오톡',
 }
 
 def correct_app(name):
