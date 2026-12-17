@@ -1,5 +1,6 @@
 """Pure, testable command parsing and local AI client."""
 import datetime as dt
+from pathlib import Path
 import json
 import re
 import urllib.request
@@ -119,6 +120,76 @@ def classify(text, now=None):
         return classify('오늘 날짜', now)
     return 'ai', text
 
+# Long-term memory is deliberately limited to explicit, editable preferences.
+# No free-form transcripts, secrets, identity data, or usage monitoring.
+PREFERENCE_OPTIONS = {
+    'subject': ('한국사','세계사','수학','국어','영어','과학','사회','경제','정보'),
+    'length': ('짧게','자세히'),
+    'examples': ('예시 포함','예시 없이'),
+    'timer': ('15분','25분','30분','45분','50분','60분'),
+}
+PREFERENCE_LABELS = {'subject':'관심 학습 분야','length':'답변 길이','examples':'예시 방식','timer':'기본 공부 타이머'}
+
+def valid_preferences(data):
+    if not isinstance(data,dict):
+        return {}
+    return {k:data[k] for k, choices in PREFERENCE_OPTIONS.items() if k in data and data[k] in choices}
+
+def read_preferences(path):
+    try:
+        p=Path(path)
+        if p.stat().st_size > 8192:
+            return {}
+        return valid_preferences(json.loads(p.read_text(encoding='utf-8')))
+    except (OSError, ValueError, UnicodeError):
+        return {}
+
+def write_preferences(path, data):
+    p=Path(path)
+    clean=valid_preferences(data)
+    if not clean:
+        p.unlink(missing_ok=True)
+        p.with_suffix('.tmp').unlink(missing_ok=True)
+        return
+    tmp=p.with_suffix('.tmp')
+    tmp.write_text(json.dumps(clean,ensure_ascii=False,indent=2),encoding='utf-8')
+    tmp.replace(p)
+
+def preference_command(text):
+    k=normalize(text)
+    if k in ('기억설정','기억설정열어줘','기억관리','내기억관리','내설정관리'):
+        return 'manage',None
+    if k in ('기억한거알려줘','기억한내용알려줘','내기억알려줘','내설정알려줘','뭘기억하고있어'):
+        return 'show',None
+    if k in ('기억다지워줘','기억모두지워줘','저장된기억지워줘','장기기억초기화','기억초기화'):
+        return 'clear',None
+    if k in ('공부타이머','공부타이머켜줘','공부타이머시작해줘','공부타이머설정해줘'):
+        return 'timer',None
+    # Only exact known values with an explicit request to remember.
+    endings=('기억해줘','기억해주세요','저장해줘','기억해')
+    for key,prefixes in {'subject':('관심과목은','관심분야는','좋아하는과목은'),
+                         'length':('답변은','설명은','답변을','설명을'),
+                         'examples':('설명방식은','답변방식은'),
+                         'timer':('기본공부타이머는','공부타이머는')}.items():
+        for value in PREFERENCE_OPTIONS[key]:
+            stem=normalize(value)
+            if any(k==prefix+stem+ending or k==prefix+stem+'라고'+ending
+                   for prefix in prefixes for ending in endings):
+                return 'set',(key,value)
+    if k.endswith(endings):
+        return 'unsupported',None
+    return None
+
+def preference_context(data):
+    p=valid_preferences(data)
+    parts=[]
+    if 'subject' in p: parts.append('관심 학습 분야: '+p['subject']+'. 관련 질문에서만 참고하세요.')
+    if p.get('length')=='짧게': parts.append('가능하면 핵심을 1~2문장으로 설명하세요.')
+    if p.get('length')=='자세히': parts.append('필요한 근거를 포함해 3문장까지 설명하세요.')
+    if p.get('examples')=='예시 포함': parts.append('관련 있는 안전한 예시를 포함하세요.')
+    if p.get('examples')=='예시 없이': parts.append('요청이 없다면 예시는 생략하세요.')
+    return ' '.join(parts)
+
 SYSTEM = ('당신은 한국어 음성 비서 아틀라스입니다. 존댓말을 사용하고 3문장 이내로 명료하게 답하세요. '
           '모르는 내용은 모른다고 하세요. 인터넷과 파일에 접근할 수 없으며 컴퓨터 작업을 수행했다고 주장하지 마세요. '
           '학습과 일상 지식 질문에 답하세요. 청소년에게 안전하고 연령에 적절한 정보만 제공하세요. 위험한 행동, 자해, 무기, 약물, 도박, 성적 콘텐츠에 대한 실행 또는 접근 방법을 안내하지 말고 안전한 대안을 제시하세요. 사용자에게 비밀이나 개인정보를 요구하지 마세요.')
@@ -165,10 +236,12 @@ def pull_ai_model(model, progress, stop):
                 progress('AI 모델 준비 중…')
     return False
 
-def local_ai(text, model, history):
+def local_ai(text, model, history, preferences=None):
     if model not in AI_MODELS:
         raise ValueError('Unsupported model')
-    messages = [{'role':'system','content':SYSTEM}] + history[-8:] + [{'role':'user','content':text}]
+    context=preference_context(preferences)
+    system=SYSTEM + (' 사용자 선택 설정: '+context if context else '')
+    messages = [{'role':'system','content':system}] + history[-8:] + [{'role':'user','content':text}]
     payload = {'model':model,'messages':messages,'stream':False,
                'options':{'num_predict':240,'num_ctx':2048,'temperature':0.4}}
     with ollama_open('/api/chat', payload, timeout=90) as resp:
