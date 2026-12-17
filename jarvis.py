@@ -20,7 +20,7 @@ from collections import deque
 
 from jarvis_version import VERSION
 import jarvis_updater
-from jarvis_core import NEURAL_VOICES, NEURAL_QUALITY, NEURAL_PACKAGE, wake_command, classify, local_ai, normalize, speech_mode, speech_segment_usable, chrome_voice_intent, correct_app, extra_command, AI_MODELS, selected_ai_model, installed_ai_models, pull_ai_model, PREFERENCE_OPTIONS, PREFERENCE_LABELS, read_preferences, write_preferences, preference_command
+from jarvis_core import NEURAL_VOICES, NEURAL_QUALITY, NEURAL_PACKAGE, VOICE_PRESETS, dialogue_control, wake_command, classify, local_ai, normalize, speech_mode, speech_segment_usable, chrome_voice_intent, correct_app, extra_command, AI_MODELS, selected_ai_model, installed_ai_models, pull_ai_model, PREFERENCE_OPTIONS, PREFERENCE_LABELS, read_preferences, write_preferences, preference_command
 from jarvis_features import CITIES, weather_request, weather, app_request, open_app, launch_app, app_status, installed_apps, blocked, ALIASES, reference_request, reference_lookup, REFERENCE_TOPICS
 
 BASE = Path(__file__).resolve().parent
@@ -79,6 +79,7 @@ class Assistant:
         self.neural_responses = None
         self.neural_failed = False
         self.dialogue_turn = False
+        self.conversation_active = False
         self.last_app = None
         self.history = []
         self.history_reset = threading.Event()
@@ -136,7 +137,7 @@ class Assistant:
         if self.neural_process is None or self.neural_process.poll() is not None:
             process=subprocess.Popen([str(NEURAL_PYTHON),'-u',str(BASE/'jarvis_core.py'),'--neural-voice-worker'],
                 stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
-                encoding='utf-8',errors='replace',bufsize=1,cwd=BASE,
+                encoding='utf-8',errors='replace',bufsize=1,cwd=BASE,env={**os.environ,'HF_HUB_OFFLINE':'1','PYTHONIOENCODING':'utf-8'},
                 creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
             self.neural_process=process
             responses=queue.Queue()
@@ -171,15 +172,17 @@ class Assistant:
             if c.get('voice_backend')=='neural' and not self.neural_failed:
                 try:
                     self.speak_neural(spoken,c)
-                    self.emit('voice_backend','Supertonic 3 · '+c.get('neural_quality','고음질')+' · 로컬 신경망')
+                    self.emit('voice_backend','Supertonic 3 · '+c.get('neural_voice','M1')+' · '+c.get('neural_quality','고음질'))
                     return
                 except Exception:
                     self.close_neural_voice()
                     self.neural_failed=True
-                    logging.warning('Neural voice unavailable; using Windows voice')
+                    logging.exception('Neural voice unavailable; using Windows voice')
+                    self.emit('voice_backend','신경망 실패 · Windows 대체 출력')
                     self.emit('notice','신경망 음성 실패: Windows 음성으로 전환했습니다. 목소리 설정에서 재시도할 수 있습니다.')
             if self.engine is not None and self.korean_voice:
-                self.emit('voice_backend','Windows · 기본 음성')
+                if not self.neural_failed:
+                    self.emit('voice_backend','Windows · 기본 음성')
                 voice=c.get('voice_id')
                 if voice not in self.voice_choices: voice=next(iter(self.voice_choices))
                 self.engine.setProperty('voice',voice)
@@ -465,7 +468,33 @@ class Assistant:
                 text=remainder
             if not text.strip(): return
         k = normalize(text)
-        if voice:
+        control=dialogue_control(text)
+        if control=='start':
+            if not config().get('ai_enabled',False):
+                self.say('AI 대화 기능이 꺼져 있어요. 설정에서 먼저 AI 대화를 켜 주세요.')
+                self.emit('ai_setup_needed','')
+                return
+            try:
+                model=selected_ai_model(config().get('ai_model','gemma3:1b'))
+                if model not in installed_ai_models(): raise ValueError('Model missing')
+            except (OSError,ValueError,KeyError,TypeError):
+                self.say('대화 모델을 연결하지 못했어요. AI 대화 설정에서 연결을 확인해 주세요.')
+                self.emit('ai_setup_needed','')
+                return
+            self.conversation_active=True
+            self.dialogue_turn=True
+            self.say('네, 말씀해 주세요. 대화를 끝내려면 대화 종료라고 말하면 돼요.')
+            return
+        if control=='end':
+            self.conversation_active=False
+            self.say('알겠습니다. 대기할게요.')
+            return
+        if control=='pause':
+            self.conversation_active=False
+            self.paused.set()
+            self.say('마이크를 껐어요.')
+            return
+        if voice and not self.conversation_active:
             chrome=chrome_voice_intent(text)
             if chrome=='confirm':
                 if not self.korean_voice and not (config().get('voice_backend')=='neural' and NEURAL_READY.is_file() and not self.neural_failed):
@@ -613,10 +642,14 @@ class Assistant:
         if app:
             web_alias = {'유튜브':'youtube','youtube':'youtube','구글':'google','google':'google','네이버':'naver','naver':'naver','계산기':'calculator','메모장':'notepad','인터넷':'browser','브라우저':'browser'}
             if app in web_alias: action = web_alias[app]
+        if self.conversation_active and app and app not in ALIASES and app not in ('유튜브','youtube','구글','google','네이버','naver','인터넷','브라우저'):
+            # In dialogue, an unknown phrase ending in a launch verb may be ordinary speech.
+            app=None
         if app and action not in ('youtube','google','naver','calculator','notepad','sleep','pause') and app not in ('인터넷','브라우저'):
             self.request_app(app)
             return
         if action == 'say':
+            self.dialogue_turn=bool(config().get('ai_enabled',False))
             self.say(value)
         elif action == 'sleep':
             self.say('다시 대기하겠습니다.')
@@ -638,13 +671,15 @@ class Assistant:
         else:
             c = config()
             if not c.get('ai_enabled', False):
-                self.say('기본 명령으로 처리하지 못했습니다. 학습과 일반 질문은 화면의 AI 대화 설정에서 활성화할 수 있습니다.')
+                self.say('일반 대화는 아직 연결되지 않았어요. 설정에서 AI 대화를 켜 주세요.')
+                self.emit('ai_setup_needed','')
                 return
             model = selected_ai_model(c.get('ai_model', 'gemma3:1b'))
             self.emit('state', '생각하는 중')
             try:
                 if model not in installed_ai_models():
-                    self.say('선택한 AI 모델이 없습니다. 화면의 AI 대화 설정에서 모델을 준비해 주세요.')
+                    self.say('선택한 AI 모델이 아직 준비되지 않았어요. AI 대화 설정에서 모델을 준비해 주세요.')
+                    self.emit('ai_setup_needed','')
                     return
                 reply = local_ai(value, model, self.history, read_preferences(PREFERENCES))
                 if not self.stop.is_set() and config().get('ai_enabled', False) and not self.history_reset.is_set():
@@ -653,7 +688,9 @@ class Assistant:
                 else:
                     self.history.clear()
             except (OSError, ValueError, KeyError, TypeError):
-                self.say('AI 연결 또는 응답에 실패했습니다. AI 대화 설정에서 연결을 확인해 주세요. 기본 기능은 계속 사용할 수 있습니다.')
+                self.conversation_active=False
+                self.emit('ai_setup_needed','')
+                self.say('AI 모델에 연결하지 못했어요. 설정에서 연결 상태를 확인해 주세요.')
 
     def run(self):
         try:
@@ -706,6 +743,7 @@ class Assistant:
                 self.emit('state','대기 중 · 아틀라스라고 불러 주세요')
                 voice_session = False
                 finished = False
+                self.conversation_active=False
                 try:
                     if self.manual.is_set():
                         self.manual.clear()
@@ -742,18 +780,18 @@ class Assistant:
                         self.execute(command,voice=True)
                         # Keep a bounded conversation window for general AI answers.
                         # Only active voice sessions may extend; never listen during TTS.
-                        if config().get('followup', True) and chrome_voice_intent(command)!='confirm':
-                            for turn in range(5):
-                                conversational=bool(config().get('conversation_mode',True) and config().get('ai_enabled',False) and self.dialogue_turn)
+                        if (self.conversation_active or config().get('followup', True)) and (self.conversation_active or chrome_voice_intent(command)!='confirm'):
+                            for turn in range(10 if self.conversation_active else 5):
+                                conversational=bool(config().get('ai_enabled',False) and (self.conversation_active or (config().get('conversation_mode',True) and self.dialogue_turn)))
                                 if turn>=2 and not conversational: break
-                                if (self.paused.is_set() or self.stop.is_set() or self.reset_mic.is_set()
+                                if (dialogue_control(command) in ('end','pause') or self.paused.is_set() or self.stop.is_set() or self.reset_mic.is_set()
                                         or not self.typed.empty() or classify(command)[0] in ('sleep','pause')
                                         or '업데이트' in normalize(command)
                                         or preference_command(command) is not None):
                                     break
-                                wait=12 if conversational else 6
+                                wait=18 if self.conversation_active else 12 if conversational else 6
                                 self.emit('state',f'듣는 중 · 추가 대화 {wait}초' if conversational else '추가 명령 대기 · 6초')
-                                nxt = self.transcribe(self.capture(timeout=wait,ready=True))
+                                nxt = self.transcribe(self.capture(timeout=wait,ready=not conversational))
                                 if not nxt or self.paused.is_set() or self.stop.is_set() or self.reset_mic.is_set() or not self.typed.empty():
                                     break
                                 command = wake_command(nxt)
@@ -762,7 +800,7 @@ class Assistant:
                                     break
                                 self.emit('heard',command)
                                 self.execute(command,voice=True)
-                                if chrome_voice_intent(command)=='confirm': break
+                                if not self.conversation_active and chrome_voice_intent(command)=='confirm': break
                     else:
                         self.say('잘 듣지 못했어요. 다시 한번 말씀해 주세요.')
                         if not self.paused.is_set() and not self.stop.is_set() and not self.reset_mic.is_set() and self.typed.empty():
@@ -788,6 +826,7 @@ class Assistant:
                     self.emit('notice','일시적인 처리 오류가 발생했습니다. 다시 시도합니다.')
                     self.stop.wait(1)
                 finally:
+                    self.conversation_active=False
                     if voice_session and finished and not self.paused.is_set() and not self.stop.is_set():
                         self.emit('voice_done', '')
         except Exception:
@@ -1089,7 +1128,7 @@ class UI:
     def voice_settings(self):
         self.cancel_auto_hide()
         dialog=tk.Toplevel(self.root);dialog.title('ATLAS · 목소리')
-        dialog.transient(self.settings_window if self.settings_visible() else self.root);dialog.grab_set();dialog.geometry('530x500')
+        dialog.transient(self.settings_window if self.settings_visible() else self.root);dialog.grab_set();dialog.geometry('570x550')
         tk.Label(dialog,text='음성 출력 설정',font=('맑은 고딕',14,'bold')).pack(pady=12)
         backend=tk.StringVar(value='신경망 음성' if config().get('voice_backend')=='neural' else 'Windows 기본 음성')
         ttk.Combobox(dialog,textvariable=backend,values=('Windows 기본 음성','신경망 음성'),state='readonly',width=36).pack(pady=5)
@@ -1098,9 +1137,12 @@ class UI:
         tk.Label(dialog,text='Windows 목소리').pack()
         combo=ttk.Combobox(dialog,state='readonly',values=labels,width=42);combo.pack(pady=4)
         if choices:combo.current(next((i for i,(id,_) in enumerate(choices) if id==config().get('voice_id')),0))
-        tk.Label(dialog,text='신경망 목소리 · M1~M5 / F1~F5').pack()
-        nv=tk.StringVar(value=config().get('neural_voice','M1'))
+        tk.Label(dialog,text='신경망 목소리 · 밝은 F2 / 또렷한 F4 / 부드러운 F5').pack()
+        nv=tk.StringVar(value=config().get('neural_voice','F2'))
         ttk.Combobox(dialog,textvariable=nv,values=NEURAL_VOICES,state='readonly').pack(pady=5)
+        presetrow=tk.Frame(dialog);presetrow.pack(pady=3)
+        for title,code in VOICE_PRESETS.items():
+            tk.Button(presetrow,text=title,command=lambda v=code:nv.set(v)).pack(side='left',padx=2)
         rate=tk.StringVar(value=config().get('voice_rate','자연스럽게'))
         ttk.Combobox(dialog,textvariable=rate,values=('차분하게','자연스럽게','빠르게'),state='readonly').pack(pady=5)
         quality=tk.StringVar(value=config().get('neural_quality','고음질'))
@@ -1121,6 +1163,7 @@ class UI:
         row=tk.Frame(dialog);row.pack(pady=10)
         tk.Button(row,text='미리 듣기',command=lambda:save(True)).pack(side='left',padx=6)
         tk.Button(row,text='저장',command=save).pack(side='left',padx=6)
+        tk.Label(dialog,textvariable=self.voice_backend,wraplength=500).pack(pady=2)
         tk.Label(dialog,text='준비 후 오프라인 합성 · 오류 시 Windows 음성으로 복귀').pack()
 
     def app_picker(self,suggestions):
@@ -1287,8 +1330,9 @@ class UI:
         tk.Label(dialog,text='일반 지식과 학습 질문에 답변합니다. 답변은 틀릴 수 있습니다.\nAI 답변은 컴퓨터 명령으로 실행되지 않습니다.\n최근 대화 맥락은 메모리에만 유지됩니다.',justify='left').pack(pady=5)
         tk.Checkbutton(dialog,text='AI 대화 사용',variable=enabled).pack(pady=5)
         ttk.Combobox(dialog,textvariable=model,values=list(AI_MODELS),state='readonly',width=23).pack(pady=5)
-        tk.Label(dialog,text='Gemma 1B: 806MB / 4B: 3.4GB\nQwen 3B: 1.9GB / 7B: 4.7GB (다운로드 용량)').pack()
-        tk.Checkbutton(dialog,text='자연스러운 연속 대화 (최대 5회 추가 질문 · 12초 대기)',variable=conversation).pack(pady=4)
+        tk.Label(dialog,text='추천: qwen3:4b-instruct (2.5GB)\n작은 PC: qwen2.5:3b (1.9GB)').pack()
+        tk.Checkbutton(dialog,text='자연스러운 연속 대화 (일반 모드 최대 5회)',variable=conversation).pack(pady=4)
+        tk.Label(dialog,text='음성으로 대화 시작 → 최대 10회 추가 발화 / 대화 종료로 즉시 대기',wraplength=480).pack()
         def save():
             self.change_setting(ai_enabled=bool(enabled.get()),ai_model=selected_ai_model(model.get()),conversation_mode=bool(conversation.get()),followup=bool(conversation.get()) or bool(self.followup_enabled.get()))
             if conversation.get(): self.followup_enabled.set(True)
@@ -1576,6 +1620,8 @@ class UI:
                 elif kind=='memory_manage': self.memory_manage()
                 elif kind=='memory_clear': self.memory_clear()
                 elif kind=='memory_set': self.memory_set(text)
+                elif kind=='ai_setup_needed':
+                    self.notice.set('AI 대화 연결이 필요합니다. 설정 → 기능 → AI 대화 설정에서 확인하세요.')
                 elif kind=='ai_progress': self.notice.set(text)
                 elif kind=='ai_result':
                     self.ai_busy=False; self.notice.set(text)
