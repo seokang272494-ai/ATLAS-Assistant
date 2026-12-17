@@ -32,6 +32,20 @@ class CoreTests(unittest.TestCase):
             self.assertIsNone(core.chrome_voice_intent(phrase),phrase)
         self.assertEqual(core.correct_app('그럼'),'그럼')
 
+    def test_app_verification(self):
+        self.assertTrue(features.app_status('크롬',lambda:{'chrome.exe'}))
+        self.assertFalse(features.app_status('크롬',lambda:{'notepad.exe'}))
+        self.assertIsNone(features.app_status('unknown',lambda:set()))
+        def failed(): raise OSError('unavailable')
+        self.assertIsNone(features.app_status('크롬',failed))
+
+    def test_app_matching_and_suggestions(self):
+        apps=[('Google Chrome','app','chrome'),('Chrome','link','chrome.lnk'),('Discord','link','discord.lnk'),('PowerShell','link','bad.lnk')]
+        self.assertEqual(features.match_app('크롬',apps)[0],'Google Chrome')
+        self.assertIn('Discord',features.app_candidates('Discor',apps))
+        self.assertEqual(features.launch_app('PowerShell',apps)[0],'blocked')
+        self.assertEqual(features.launch_app('unknown',[],verify=False)[0],'missing')
+
     def test_game_aliases(self):
         apps=[
             ('League of Legends','app','league'),
