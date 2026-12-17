@@ -45,6 +45,26 @@ class CoreTests(unittest.TestCase):
         self.assertIsNone(features.match_app('롤',[('롤 설치','link','setup.lnk')]))
         self.assertIsNone(features.match_app('얼불춤',[]))
 
+    def test_reference_request(self):
+        self.assertEqual(features.reference_request('광합성 검색해서 알려 줘'),'광합성')
+        self.assertEqual(features.reference_request('인터넷에서 고려에 대해 알려 줘'),'고려')
+        self.assertEqual(features.reference_request('위키백과에서 미분을 검색해 줘'),'미분')
+        self.assertEqual(features.reference_request('아무거나 검색해서 알려 줘'),'')
+        self.assertIsNone(features.reference_request('구글에서 고려 검색해 줘'))
+        self.assertIsNone(features.reference_request('오늘 날씨 알려 줘'))
+
+    def test_reference_lookup(self):
+        def fetch(url):
+            self.assertTrue(url.startswith('https://ko.wikipedia.org/w/api.php?'))
+            return {'query':{'pages':[{'title':'광합성','extract':'첫 문장. 두 번째 문장. 세 번째 문장.'}]}}
+        excerpt,source=features.reference_lookup('광합성',fetch)
+        self.assertEqual(excerpt,'첫 문장. 두 번째 문장.')
+        self.assertTrue(source.startswith('https://ko.wikipedia.org/wiki/'))
+        with self.assertRaises(ValueError):
+            features.reference_lookup('unexpected',fetch)
+        with self.assertRaises(ValueError):
+            features.reference_lookup('광합성',lambda url:{'query':{'pages':[{'missing':True}]}})
+
     def test_speech_confidence(self):
         mode=core.speech_mode('balanced')
         self.assertTrue(core.speech_segment_usable(.82,-.4,mode))
