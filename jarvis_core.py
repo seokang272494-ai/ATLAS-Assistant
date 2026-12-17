@@ -201,11 +201,11 @@ def preference_context(data):
     if p.get('examples')=='예시 없이': parts.append('요청이 없다면 예시는 생략하세요.')
     return ' '.join(parts)
 
-SYSTEM = ('당신은 한국어 음성 비서 아틀라스입니다. 친절하고 자연스러운 한국어 존댓말로 대화하세요. 보통 1~3문장으로 핵심부터 말하고, 자세한 설명을 요청하면 조금 더 설명하세요. 앞선 대화의 주제와 사용자의 후속 질문을 연결하세요. 음성으로 읽기 좋은 문장을 사용하고 마크다운 표, 불필요한 인사, 같은 표현의 반복은 피하세요. 자신을 사람이나 친구 관계의 대체물로 표현하지 마세요. '
+SYSTEM = ('당신은 한국어 음성 비서 아틀라스입니다. 친절하고 자연스러운 한국어 존댓말로 대화하세요. 보통 1~3문장으로 핵심부터 말하고, 자세한 설명을 요청하면 조금 더 설명하세요. 앞선 대화의 주제와 사용자의 후속 질문을 연결하세요. 짧은 질문이나 생략된 주어도 문맥으로 이해하고 불확실할 때만 짧게 확인하세요. 일상적인 인사나 가벼운 잡담에도 자연스럽게 답하세요. 말투는 부드럽고 담백하게 유지하세요. 음성으로 읽기 좋은 문장을 사용하고 마크다운 표, 불필요한 인사, 같은 표현의 반복은 피하세요. 자신을 사람이나 친구 관계의 대체물로 표현하지 마세요. '
           '모르는 내용은 모른다고 하세요. 인터넷과 파일에 접근할 수 없으며 컴퓨터 작업을 수행했다고 주장하지 마세요. '
           '학습과 일상 지식 질문에 답하세요. 청소년에게 안전하고 연령에 적절한 정보만 제공하세요. 위험한 행동, 자해, 무기, 약물, 도박, 성적 콘텐츠에 대한 실행 또는 접근 방법을 안내하지 말고 안전한 대안을 제시하세요. 사용자에게 비밀이나 개인정보를 요구하지 마세요.')
 
-AI_MODELS = {'gemma3:1b': '약 806MB', 'gemma3:4b': '약 3.4GB', 'qwen2.5:3b': '약 1.9GB', 'qwen2.5:7b': '약 4.7GB'}
+AI_MODELS = {'gemma3:1b': '약 806MB', 'gemma3:4b': '약 3.4GB', 'qwen2.5:3b': '약 1.9GB', 'qwen2.5:7b': '약 4.7GB', 'qwen3:4b-instruct': '약 2.5GB'}
 
 def selected_ai_model(value):
     return value if value in AI_MODELS else 'gemma3:1b'
@@ -247,6 +247,16 @@ def pull_ai_model(model, progress, stop):
                 progress('AI 모델 준비 중…')
     return False
 
+DIALOGUE_START = ('대화시작','대화시작해줘','대화모드시작','대화모드','대화하자','이야기하자')
+DIALOGUE_END = ('대화끝','대화종료','대화끝내줘','대화모드종료','이제그만','그만','대기해','대기해줘','됐어','대기모드','대화그만','대화종료해줘','그만듣고대기해','대기로돌아가','종료할게')
+
+def dialogue_control(text):
+    key=normalize(text)
+    if key in DIALOGUE_START: return 'start'
+    if key in DIALOGUE_END: return 'end'
+    if classify(text)[0]=='pause': return 'pause'
+    return None
+
 def local_ai(text, model, history, preferences=None):
     if model not in AI_MODELS:
         raise ValueError('Unsupported model')
@@ -270,6 +280,8 @@ NEURAL_VOICES = tuple(f'{gender}{i}' for gender in ('M','F') for i in range(1,6)
 NEURAL_SPEEDS = {'차분하게':.95,'자연스럽게':1.05,'빠르게':1.18}
 NEURAL_PACKAGE = 'supertonic==1.3.1'
 
+VOICE_PRESETS = {'밝고 경쾌한 여성':'F2','또렷하고 자신감 있는 여성':'F4','부드러운 여성':'F5'}
+
 def neural_voice_options(voice,rate):
     return (voice if voice in NEURAL_VOICES else 'M1', NEURAL_SPEEDS.get(rate,1.05))
 
@@ -282,7 +294,7 @@ def neural_synthesize(tts, text, voice='M1', rate='자연스럽게', quality='�
     voice,speed=neural_voice_options(voice,rate)
     text=text.strip()[:650]
     if not text: raise ValueError('Empty utterance')
-    samples,_=tts.synthesize(text,voice_style=tts.get_voice_style(voice_name=voice),
+    samples,_=tts.synthesize(text,voice_style=tts.get_voice_style(voice),
                             lang='ko',total_steps=NEURAL_QUALITY.get(quality,12),speed=speed,silence_duration=.30)
     samples=np.asarray(samples,dtype=np.float32).squeeze()
     sr=int(tts.sample_rate)
