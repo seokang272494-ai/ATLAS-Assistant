@@ -163,8 +163,13 @@ def match_app(query, apps):
         good=[a for a in apps if not blocked(a[0]) and any(len(c)>=3 and re.fullmatch(re.escape(c)+r'(?:20\d\d|365|\d{1,2})',normalize(a[0])) for c in candidates)]
     if not good: return None
     names={normalize(a[0]) for a in good}
-    if len(names)>1: return None
-    return good[0]
+    if len(names)>1:
+        exact=[a for a in good if normalize(a[0])==k]
+        if exact: return min(exact,key=lambda a:0 if a[1]=='app' else 1)
+        if k in ALIASES and all(normalize(a[0]) in candidates for a in good):
+            return min(good,key=lambda a:(0 if a[1]=='app' else 1,candidates.index(normalize(a[0]))))
+        return None
+    return min(good,key=lambda a:0 if a[1]=='app' else 1)
 
 def desktop_game_shortcuts():
     """Find existing shortcuts only, not arbitrary executables or new downloads."""
@@ -241,7 +246,7 @@ def running_process_names():
     exe=Path(os.environ.get('SystemRoot',r'C:\Windows'))/'System32'/'tasklist.exe'
     result=subprocess.run([str(exe),'/FO','CSV','/NH'],capture_output=True,
                           timeout=3,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-    if result.returncode: return set()
+    if result.returncode: raise OSError('Process listing unavailable')
     return {row[0].lower() for row in csv.reader(io.StringIO(result.stdout.decode('mbcs',errors='replace'))) if row}
 
 def app_candidates(query, apps):
@@ -270,6 +275,14 @@ def launch_app(query, apps=None, verify=True):
     if blocked(query): return 'blocked',query,[]
     apps=installed_apps() if apps is None else apps
     a=match_app(query,apps)
+    if a is None and normalize(query) in ('크롬','구글크롬','chrome','googlechrome') and os.name=='nt':
+        for env in ('PROGRAMFILES','PROGRAMFILES(X86)','LOCALAPPDATA'):
+            root=os.environ.get(env)
+            if not root: continue
+            path=Path(root)/'Google/Chrome/Application/chrome.exe'
+            if path.is_file():
+                a=('Google Chrome','known_exe',str(path))
+                break
     if a is None: return 'missing',query,app_candidates(query,apps)
     name,kind,target=a
     try:
@@ -278,6 +291,8 @@ def launch_app(query, apps=None, verify=True):
             subprocess.Popen([str(exe),'shell:AppsFolder\\'+target],shell=False)
         elif kind=='link':
             os.startfile(target)
+        elif kind=='known_exe' and normalize(query) in ('크롬','구글크롬','chrome','googlechrome'):
+            subprocess.Popen([target],shell=False)
         else:
             return 'failed',name,[]
     except (OSError,ValueError):
