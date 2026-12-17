@@ -141,7 +141,28 @@ for names in tuple(ALIASES.values()):
 
 BLOCK=('powershell','commandprompt','명령프롬프트','registryeditor','레지스트리','terminal','터미널','uninstall','제거','관리자','administrator','task scheduler','작업스케줄러','제어판','controlpanel','windowssecurity','windows보안','설치','installer','setup','제어','systemconfiguration','시스템구성','서비스','services','컴퓨터관리','computer management','taskmanager','작업관리자','settings','설정','remote desktop','원격데스크톱')
 
+# Compositional grammar: optional discourse markers, a known target,
+# grammatical particles, an action and a polite or casual ending.
+WEB_TARGETS={'유튜브','유투브','youtube','구글','google','네이버','naver','인터넷','브라우저'}
+FLEX_PREFIX=r'(?:(?:아틀라스|저기|혹시|그러면|그럼|지금|먼저|일단|부탁인데|있잖아|나|내가|나한테))*'
+FLEX_FILL=r'(?:(?:좀|조금|한번|바로|다시|먼저|빨리|잠깐|지금|일단))*'
+FLEX_END=r'(?:줘|주세요|주라|주렴|주시겠어요|주실래요|주실수있나요|주실수있어요|주실수있을까요|줄래|줄래요|줄수있어|줄수있니|줄수있을까|줄수있나요|주면안돼|주면좋겠어|주면좋겠는데|봐|봐줘|봐주세요|볼래|볼래요|해|해줘|해봐|할래|할수있어|주세요)?'
+FLEX_VERB=r'(?:실행시켜|실행해|실행|실행할|실행좀해|켜|켜주|켜볼|열어|열어주|열어볼|시작해|띄워|띄워주|틀어|들어가|들어가주|접속해|접속|접속시켜|켜기|열기|실행하기|들어가기)'
+def known_app_request(text):
+    k=normalize(text)
+    known=set(ALIASES)|WEB_TARGETS
+    for name in sorted(known,key=len,reverse=True):
+        target=re.escape(name)
+        body=target+r'(?:앱|프로그램|게임|사이트)?(?:을|를|에|으로|로)?'
+        if re.fullmatch(FLEX_PREFIX+body+FLEX_FILL+FLEX_VERB+FLEX_END,k):
+            return name
+        if re.fullmatch(FLEX_PREFIX+FLEX_FILL+FLEX_VERB+FLEX_END+body,k):
+            return name
+    return None
+
 def app_request(text):
+    known=known_app_request(text)
+    if known: return known
     k=normalize(text)
     if k.startswith('아틀라스'): k=k[len('아틀라스'):]
     # Destination particles are handled separately from ordinary launch verbs.
