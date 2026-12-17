@@ -15,6 +15,17 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(core.neural_voice_options('untrusted','unknown'),('M1',1.05))
         self.assertEqual(len(core.NEURAL_VOICES),10)
 
+    def test_conversation_models_and_voice_quality(self):
+        self.assertEqual(core.selected_ai_model('qwen2.5:3b'),'qwen2.5:3b')
+        self.assertEqual(core.selected_ai_model('qwen2.5:7b'),'qwen2.5:7b')
+        self.assertEqual(core.NEURAL_QUALITY['고음질'],12)
+        history=[{'role':'user','content':'고려에 대해 알려 줘'},{'role':'assistant','content':'고려는 왕건이 세웠습니다.'}]
+        with patch.object(core,'ollama_open',return_value=io.BytesIO(b'{"message":{"content":"test answer"}}')) as request:
+            core.local_ai('그 다음은?','qwen2.5:3b',history)
+            payload=request.call_args.args[1]
+            self.assertEqual(payload['messages'][1]['content'],'고려에 대해 알려 줘')
+            self.assertEqual(payload['messages'][-1]['content'],'그 다음은?')
+
     def test_repeated_wake(self):
         self.assertEqual(core.wake_command('헤이 아틀라스, 아틀라스, 타이머'), '타이머')
         self.assertIsNone(core.wake_command('오늘은 날씨가 좋다'))
@@ -191,11 +202,11 @@ class CoreTests(unittest.TestCase):
 
     def test_chat_keeps_short_history(self):
         history=[]
-        for _ in range(6):
+        for _ in range(8):
             with patch.object(core, 'ollama_open', return_value=io.BytesIO(b'{"message":{"content":"test answer"}}')) as request:
                 self.assertEqual(core.local_ai('question','gemma3:1b',history),'test answer')
                 self.assertEqual(request.call_args.args[0],'/api/chat')
-        self.assertEqual(len(history),8)
+        self.assertEqual(len(history),12)
 
     def test_model_pull(self):
         status=io.BytesIO(b'{"status":"downloading","total":100,"completed":50}\n{"status":"success"}\n')
