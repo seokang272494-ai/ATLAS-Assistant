@@ -114,17 +114,57 @@ def classify(text, now=None):
 
 SYSTEM = ('당신은 한국어 음성 비서 아틀라스입니다. 존댓말을 사용하고 3문장 이내로 명료하게 답하세요. '
           '모르는 내용은 모른다고 하세요. 인터넷과 파일에 접근할 수 없으며 컴퓨터 작업을 수행했다고 주장하지 마세요. '
-          '청소년에게 안전하고 연령에 적절한 정보만 제공하고 위험한 행동은 안내하지 마세요.')
+          '학습과 일상 지식 질문에 답하세요. 청소년에게 안전하고 연령에 적절한 정보만 제공하세요. 위험한 행동, 자해, 무기, 약물, 도박, 성적 콘텐츠에 대한 실행 또는 접근 방법을 안내하지 말고 안전한 대안을 제시하세요. 사용자에게 비밀이나 개인정보를 요구하지 마세요.')
+
+AI_MODELS = {'gemma3:1b': '약 806MB', 'gemma3:4b': '약 3.4GB'}
+
+def selected_ai_model(value):
+    return value if value in AI_MODELS else 'gemma3:1b'
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ValueError('Unexpected redirect from local AI')
+
+def ollama_open(path, payload=None, timeout=5):
+    if path not in ('/api/tags', '/api/pull', '/api/chat'):
+        raise ValueError('Unsupported local AI endpoint')
+    data = None if payload is None else json.dumps(payload).encode('utf-8')
+    req = urllib.request.Request('http://127.0.0.1:11434' + path, data=data,
+                                 headers={'Content-Type':'application/json'})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    return opener.open(req, timeout=timeout)
+
+def installed_ai_models():
+    with ollama_open('/api/tags') as resp:
+        data = json.load(resp)
+    return {item.get('name', item.get('model')) for item in data['models']}
+
+def pull_ai_model(model, progress, stop):
+    if model not in AI_MODELS:
+        raise ValueError('Unsupported model')
+    with ollama_open('/api/pull', {'model':model, 'stream':True, 'insecure':False}, timeout=120) as resp:
+        for line in resp:
+            if stop.is_set():
+                return False
+            item = json.loads(line)
+            if item.get('error'):
+                raise ValueError('Model download failed')
+            if item.get('status') == 'success':
+                return model in installed_ai_models()
+            total, done = item.get('total',0), item.get('completed',0)
+            if total and isinstance(done, (int,float)):
+                progress('AI 모델 다운로드 중: '+str(max(0,min(100,int(100*done/total))))+'% (현재 파일)')
+            else:
+                progress('AI 모델 준비 중…')
+    return False
 
 def local_ai(text, model, history):
+    if model not in AI_MODELS:
+        raise ValueError('Unsupported model')
     messages = [{'role':'system','content':SYSTEM}] + history[-8:] + [{'role':'user','content':text}]
-    payload = json.dumps({'model':model,'messages':messages,'stream':False,
-                          'options':{'num_predict':240,'num_ctx':2048}}).encode('utf-8')
-    req = urllib.request.Request('http://127.0.0.1:11434/api/chat', data=payload,
-                                 headers={'Content-Type':'application/json'})
-    # Never use a system HTTP proxy for private, loopback requests.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(req, timeout=90) as resp:
+    payload = {'model':model,'messages':messages,'stream':False,
+               'options':{'num_predict':240,'num_ctx':2048,'temperature':0.4}}
+    with ollama_open('/api/chat', payload, timeout=90) as resp:
         answer = json.load(resp)['message']['content'].strip()
     if not answer:
         raise ValueError('Empty AI answer')
