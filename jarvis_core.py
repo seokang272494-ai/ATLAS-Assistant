@@ -53,6 +53,17 @@ def correct_app(name):
     key = normalize(name)
     return APP_CORRECTIONS.get(key, key)
 
+def chrome_voice_intent(text):
+    """Handle reported Chrome confusions only in an active voice command."""
+    k=normalize(text)
+    # A common Korean connective is ambiguous; never launch from it silently.
+    action=r'(?:을|를)?(?:좀|한번)?(?:켜(?:줘|주세요|봐|줄래)?|열어(?:줘|주세요|봐|줄래)?|실행(?:해(?:줘|주세요|봐)?|시켜(?:줘|주세요)?)?|띄워(?:줘|주세요)?|틀어(?:줘|주세요)?)'
+    if re.fullmatch(r'그럼(?:'+action+r')?',k):
+        return 'confirm'
+    if re.fullmatch(r'(?:크롬|구글크롬|그롬|크럼|크름|크로움|chrome)(?:'+action+r')?',k):
+        return 'open'
+    return None
+
 def extra_command(text):
     """Recognize bounded actions; never interpret speech as executable code."""
     k = normalize(text)
