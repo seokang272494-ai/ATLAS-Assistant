@@ -4,6 +4,7 @@ import threading
 import unittest
 from unittest.mock import patch
 import jarvis_core as core
+import jarvis_features as features
 
 class CoreTests(unittest.TestCase):
     def test_repeated_wake(self):
@@ -13,6 +14,20 @@ class CoreTests(unittest.TestCase):
     def test_timer(self):
         self.assertEqual(core.extra_command('30분 타이머 설정해 줘'), ('timer',1800))
         self.assertEqual(core.extra_command('타이머'), ('timer_help',''))
+
+    def test_natural_app_requests(self):
+        for text in ('크롬 좀 켜 줘','크롬을 좀 열어 줘','크롬 한번 실행해 봐','크롬 열어 줄래'):
+            self.assertEqual(features.app_request(text),'크롬')
+        self.assertIsNone(features.app_request('크롬 켜지 마'))
+        self.assertEqual(core.correct_app('크로움'),'크롬')
+
+    def test_speech_confidence(self):
+        mode=core.speech_mode('balanced')
+        self.assertTrue(core.speech_segment_usable(.82,-.4,mode))
+        self.assertFalse(core.speech_segment_usable(.95,-1.2,mode))
+        self.assertFalse(core.speech_segment_usable(.1,-2.0,mode))
+        self.assertLess(mode['wake_silence'],mode['command_silence'])
+        self.assertLess(core.speech_mode('fast')['command_beam'],core.speech_mode('precise')['command_beam'])
 
     def test_model_selection(self):
         self.assertEqual(core.selected_ai_model('gemma3:4b'), 'gemma3:4b')
