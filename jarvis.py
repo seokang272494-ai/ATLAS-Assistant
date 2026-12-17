@@ -1,6 +1,7 @@
 import ctypes
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import queue
@@ -19,7 +20,7 @@ from collections import deque
 from jarvis_version import VERSION
 import jarvis_updater
 from jarvis_core import wake_command, classify, local_ai, normalize, speech_mode, speech_segment_usable, chrome_voice_intent, correct_app, extra_command, AI_MODELS, selected_ai_model, installed_ai_models, pull_ai_model, PREFERENCE_OPTIONS, PREFERENCE_LABELS, read_preferences, write_preferences, preference_command
-from jarvis_features import CITIES, weather_request, weather, app_request, open_app, reference_request, reference_lookup, REFERENCE_TOPICS
+from jarvis_features import CITIES, weather_request, weather, app_request, open_app, launch_app, app_status, installed_apps, blocked, ALIASES, reference_request, reference_lookup, REFERENCE_TOPICS
 
 BASE = Path(__file__).resolve().parent
 CONFIG = BASE / 'settings.json'
@@ -70,6 +71,8 @@ class Assistant:
         self.reset_mic = threading.Event()
         self.engine = None
         self.korean_voice = False
+        self.voice_choices = {}
+        self.last_app = None
         self.history = []
         self.history_reset = threading.Event()
         self.model = None
@@ -90,14 +93,13 @@ class Assistant:
             for voice in self.engine.getProperty('voices'):
                 meta = (str(voice.id) + str(voice.name) + str(voice.languages)).lower()
                 if any(x in meta for x in ('korean', 'heami', 'ko-kr', 'ko_kr', '한국어', '0412')):
-                    self.engine.setProperty('voice', voice.id)
-                    self.korean_voice = True
-                    break
-            self.engine.setProperty('rate', 170)
+                    self.voice_choices[str(voice.id)]=str(voice.name)
+            self.korean_voice=bool(self.voice_choices)
+            self.emit('voice_catalog',list(self.voice_choices.items()))
         except Exception:
             logging.exception('TTS initialization failed')
         if not self.korean_voice:
-            self.emit('notice', '한국어 음성 없음: 호출 시 알림음, 답변은 화면에 표시됩니다. Windows 한국어 음성을 설치한 뒤 재시작하세요.')
+            self.emit('notice','한국어 Windows 음성이 없습니다. 화면 안내 또는 알림음을 사용합니다.')
 
     def say(self, text):
         self.emit('answer', text)
@@ -106,15 +108,47 @@ class Assistant:
             return
         try:
             if self.engine is not None and self.korean_voice:
-                spoken = re.sub(r'[*#`_]', '', text)[:650]
-                self.engine.say(spoken)
-                self.engine.runAndWait()
+                c=config()
+                voice=c.get('voice_id')
+                if voice not in self.voice_choices: voice=next(iter(self.voice_choices))
+                self.engine.setProperty('voice',voice)
+                self.engine.setProperty('rate',{'차분하게':150,'자연스럽게':165,'빠르게':185}.get(c.get('voice_rate'),165))
+                self.engine.setProperty('volume',.92)
+                spoken=re.sub(r'[*#`_]', '', text)[:650]
+                spoken=re.sub(r'\s+',' ',spoken).strip()
+                # Separate complete sentences to allow the installed voice to
+                # apply its own punctuation and pauses.
+                for phrase in re.split(r'(?<=[.!?。])\s+',spoken):
+                    if self.stop.is_set(): break
+                    if phrase:
+                        self.engine.say(phrase)
+                        self.engine.runAndWait()
             else:
                 import winsound
                 winsound.MessageBeep()
         except Exception:
             logging.exception('TTS playback failed')
-            self.emit('notice', '음성 출력 오류: 화면에서 답변을 확인하세요.')
+            self.emit('notice','음성 출력 오류: 화면에서 답변을 확인하세요.')
+
+    def request_app(self, app):
+        self.last_app=app
+        self.emit('state','앱 확인 중')
+        try:
+            status,name,choices=launch_app(app)
+        except (OSError,ValueError):
+            status,name,choices='failed',app,[]
+        self.emit('app_result',(status,name))
+        if status=='running':
+            self.say(f'{name}의 실행 중인 프로세스를 확인했습니다.')
+        elif status=='requested':
+            self.say(f'{name} 실행을 요청했습니다. 아직 시작 완료는 확인하지 못했습니다.')
+        elif status=='missing':
+            if choices: self.emit('app_suggestions',choices)
+            self.say(f'{name} 앱을 찾지 못했습니다. 앱 목록에서 직접 선택하거나 다시 확인해 주세요.')
+        elif status=='blocked':
+            self.say('시스템 관리 도구는 실행하지 않습니다.')
+        else:
+            self.say(f'{name} 실행 요청에 실패했습니다. 다시 실행해 달라고 말하면 재시도하겠습니다.')
 
     def capture(self, timeout=None, standby=False):
         """Record one phrase using local energy gating; release mic before inference/TTS."""
@@ -313,6 +347,26 @@ class Assistant:
                 text='크롬 열어 줘'
                 k=normalize(text)
         self.emit('reference_source','')
+        if k in ('목소리테스트','음성테스트','목소리들려줘'):
+            self.say('안녕하세요. 아틀라스입니다. 어떤 일을 도와드릴까요?')
+            return
+        if k in ('앱목록','앱목록보여줘','설치된앱보여줘','프로그램목록','실행가능한앱'):
+            self.emit('app_picker',[])
+            self.say('설치된 앱 목록을 화면에서 확인할 수 있습니다.')
+            return
+        if k in ('다시실행','다시실행해줘','다시켜줘','앱다시실행','앱다시실행해줘'):
+            if self.last_app:
+                self.request_app(self.last_app)
+            else: self.say('다시 실행할 앱 이름을 먼저 알려 주세요.')
+            return
+        if k in ('실행확인','실행확인해줘','다시확인해줘','앱실행확인','켜졌어','실행됐어'):
+            if not self.last_app:
+                self.say('어떤 앱인지 먼저 알려 주세요.')
+                return
+            result=app_status(self.last_app)
+            self.emit('app_result',('running' if result is True else 'unverified',self.last_app))
+            self.say('실행 중인 프로세스를 확인했습니다.' if result is True else '실행 완료를 확인하지 못했습니다. 앱이 아직 시작 중이거나 확인을 지원하지 않는 앱일 수 있습니다.')
+            return
         if self.history_reset.is_set():
             self.history.clear()
             self.history_reset.clear()
@@ -415,12 +469,13 @@ class Assistant:
         app = app_request(text)
         if app:
             app = correct_app(app)
+        elif voice and k in ALIASES:
+            app = correct_app(k)
         if app:
             web_alias = {'유튜브':'youtube','youtube':'youtube','구글':'google','google':'google','네이버':'naver','naver':'naver','계산기':'calculator','메모장':'notepad','인터넷':'browser','브라우저':'browser'}
             if app in web_alias: action = web_alias[app]
         if app and action not in ('youtube','google','naver','calculator','notepad','sleep','pause') and app not in ('인터넷','브라우저'):
-            try: self.say(open_app(app))
-            except (OSError, ValueError): self.say('앱 실행에 실패했습니다.')
+            self.request_app(app)
             return
         if action == 'say':
             self.say(value)
@@ -587,6 +642,7 @@ class UI:
         self.update_busy = False
         self.ai_busy = False
         self.speech_download_busy = False
+        self.voice_catalog = []
         self.hide_timer = None
         self.voice_auto_hide = False
         self.auto_hide_enabled = tk.BooleanVar(value=bool(config().get('auto_hide', True)))
@@ -595,7 +651,7 @@ class UI:
         root.bind_all('<ButtonPress>', self.cancel_auto_hide, add='+')
         root.bind_all('<KeyPress>', self.cancel_auto_hide, add='+')
         root.title('ATLAS | Voice Console')
-        root.geometry('900x720')
+        root.geometry('980x760')
         root.minsize(780,650)
         root.configure(bg='#080f1c')
         root.protocol('WM_DELETE_WINDOW',self.hide)
@@ -619,6 +675,8 @@ class UI:
         menu.add_checkbutton(label='연속 명령 듣기 (최대 2회)',variable=self.followup_enabled,command=lambda:self.change_setting(followup=bool(self.followup_enabled.get())))
         menu.add_checkbutton(label='호출 시 음성 인사',variable=self.spoken_wake,command=lambda:self.change_setting(spoken_wake=bool(self.spoken_wake.get())))
         menu.add_separator()
+        menu.add_command(label='목소리 설정',command=self.voice_settings)
+        menu.add_command(label='설치된 앱 목록',command=lambda:self.app_picker([]))
         menu.add_command(label='기억 관리',command=self.memory_manage)
         menu.add_command(label='온라인 학습 검색 도움말',command=self.reference_help)
         menu.add_command(label='로그인 시 자동 실행 켜기',command=lambda:self.startup(True))
@@ -636,7 +694,7 @@ class UI:
         right=tk.Frame(body,bg=panel,highlightbackground=edge,highlightthickness=1)
         right.grid(row=0,column=1,sticky='nsew',padx=(9,0))
         label(left,'01   /   VOICE LINK',fg=muted,font=('Segoe UI',10,'bold')).pack(anchor='w',padx=18,pady=(15,0))
-        self.orb=tk.Canvas(left,width=280,height=200,bg=panel,highlightthickness=0)
+        self.orb=tk.Canvas(left,width=320,height=244,bg=panel,highlightthickness=0)
         self.orb.pack(pady=(3,0),fill='x')
         self.orb.bind('<Configure>',lambda e:self.draw_orb())
         self.state=tk.StringVar(value='시작 중')
@@ -700,6 +758,12 @@ class UI:
         self.reference_url=''
         self.source_button=button(actions,'자료 출처',self.open_reference_source,state='disabled')
         self.source_button.pack(side='left',padx=6)
+        appbar=tk.Frame(right,bg=panel);appbar.pack(fill='x',padx=18,pady=3)
+        button(appbar,'앱 목록',lambda:self.app_picker([])).pack(side='left')
+        button(appbar,'재확인',lambda:self.worker.typed.put('실행 확인')).pack(side='left',padx=4)
+        button(appbar,'재실행',lambda:self.worker.typed.put('다시 실행')).pack(side='left')
+        self.app_indicator=tk.StringVar(value='APP LINK  /  대기')
+        label(right,textvariable=self.app_indicator,fg=cyan,font=('맑은 고딕',9),wraplength=350).pack(anchor='w',padx=18,pady=3)
         location=tk.Frame(right,bg=panel);location.pack(anchor='w',padx=18,pady=4)
         label(location,'날씨 도시').pack(side='left',padx=(0,8))
         self.city=ttk.Combobox(location,state='readonly',values=sorted(CITIES),width=11,style='Atlas.TCombobox')
@@ -728,27 +792,96 @@ class UI:
         w=max(1,c.winfo_width()); h=max(1,c.winfo_height())
         x=w/2;y=h/2
         c.delete('all')
-        color='#53677d' if self.worker.paused.is_set() else '#63e6ff'
-        phase=getattr(self,'orb_phase',0)
-        level=getattr(self,'orb_level',0)
-        for radius,col in ((89,'#233b54'),(76,'#2d526b'),(58,'#233b54')):
-            c.create_oval(x-radius,y-radius,x+radius,y+radius,outline=col,width=1)
-        c.create_arc(x-83,y-83,x+83,y+83,start=phase,extent=105,style='arc',outline=color,width=3)
-        c.create_arc(x-83,y-83,x+83,y+83,start=phase+180,extent=48,style='arc',outline=color,width=2)
-        r=43+min(12,level/8)
-        c.create_oval(x-r,y-r,x+r,y+r,fill='#142b40',outline=color,width=2)
-        for i,factor in enumerate((.45,.8,1,.6,.35)):
-            bar=6+min(28,level*factor/3)
-            px=x+(i-2)*12
-            c.create_line(px,y-bar/2,px,y+bar/2,fill=color,width=4,capstyle='round')
+        state=self.state.get() if hasattr(self,'state') else ''
+        paused=self.worker.paused.is_set()
+        active=any(t in state for t in ('듣는 중','명령 대기','인식 중'))
+        thinking=any(t in state for t in ('생각','조회','확인 중'))
+        color='#53677d' if paused else '#a78bfa' if thinking else '#66efff' if active else '#37b8e3' if '말하는 중' in state else '#4e91b6'
+        phase=getattr(self,'orb_phase',0);level=getattr(self,'orb_level',0)
+        scale=max(.25,min(1,(min(w,h)-8)/230))
+        def ring(r):
+            r*=scale;return x-r,y-r,x+r,y+r
+        for i in range(0,360,6):
+            t=math.radians(i);inner=(106 if i%30==0 else 110)*scale
+            outer=115*scale
+            c.create_line(x+inner*math.cos(t),y+inner*math.sin(t),x+outer*math.cos(t),y+outer*math.sin(t),fill='#38546c' if i%30==0 else '#1e3549')
+        for radius,col in ((101,'#25475f'),(90,'#1e3549'),(72,'#31536b'),(49,'#243c56')):
+            c.create_oval(*ring(radius),outline=col,width=1)
+        c.create_arc(*ring(99),start=phase,extent=108,style='arc',outline=color,width=3)
+        c.create_arc(*ring(91),start=-phase*1.5,extent=75,style='arc',outline=color,width=2)
+        c.create_arc(*ring(99),start=phase+180,extent=58,style='arc',outline=color,width=2)
+        for radius in range(46,8,-3):
+            f=(46-radius)/46
+            shade=f'#{int(12+8*f):02x}{int(28+28*f):02x}{int(45+30*f):02x}'
+            c.create_oval(*ring(radius),fill=shade,outline='')
+        for i in range(13):
+            amp=(9+level*.22)*(0.4+0.6*abs(math.sin(i*.9+phase*.05)))
+            if not active: amp*=.55
+            px=x+(i-6)*6*scale
+            c.create_line(px,y-amp*scale,px,y+amp*scale,fill=color,width=2,capstyle='round')
+        c.create_text(x,y+63*scale,text='OFFLINE' if paused else 'PROCESSING' if thinking else 'LISTENING' if active else 'VOICE LINK',fill=color,font=('Segoe UI',8,'bold'))
 
     def orb_tick(self):
         if self.closed:return
         if self.root.state()!='iconic':
-            self.orb_phase=(self.orb_phase+3)%360
-            self.orb_level=max(0,self.orb_level*.85)
+            self.orb_phase=(self.orb_phase+5)%360
+            self.orb_level=max(0,self.orb_level*.90)
             self.draw_orb()
-        self.root.after(120,self.orb_tick)
+        self.root.after(85,self.orb_tick)
+
+    def voice_settings(self):
+        self.cancel_auto_hide()
+        dialog=tk.Toplevel(self.root);dialog.title('ATLAS · 목소리')
+        dialog.transient(self.root);dialog.grab_set();dialog.geometry('460x250')
+        tk.Label(dialog,text='음성 출력 설정',font=('맑은 고딕',14,'bold')).pack(pady=12)
+        choices=list(self.voice_catalog)
+        labels=[f'{name} ({i+1})' for i,(_,name) in enumerate(choices)]
+        combo=ttk.Combobox(dialog,state='readonly',values=labels,width=42);combo.pack(pady=6)
+        if choices:combo.current(next((i for i,(id,_) in enumerate(choices) if id==config().get('voice_id')),0))
+        else:tk.Label(dialog,text='한국어 Windows 음성을 찾지 못했습니다.').pack()
+        rate=tk.StringVar(value=config().get('voice_rate','자연스럽게'))
+        ttk.Combobox(dialog,textvariable=rate,values=('차분하게','자연스럽게','빠르게'),state='readonly').pack(pady=5)
+        def save(preview=False):
+            kwargs={'voice_rate':rate.get()}
+            if choices and combo.current()>=0:kwargs['voice_id']=choices[combo.current()][0]
+            self.change_setting(**kwargs)
+            if preview:self.worker.typed.put('목소리 테스트')
+            else:dialog.destroy()
+        row=tk.Frame(dialog);row.pack(pady=10)
+        tk.Button(row,text='미리 듣기',command=lambda:save(True)).pack(side='left',padx=6)
+        tk.Button(row,text='저장',command=save).pack(side='left',padx=6)
+        tk.Label(dialog,text='설치된 Windows 음성만 사용합니다.').pack()
+
+    def app_picker(self,suggestions):
+        self.cancel_auto_hide()
+        self.root.deiconify()
+        dialog=tk.Toplevel(self.root);dialog.title('ATLAS · 설치된 앱')
+        dialog.transient(self.root);dialog.geometry('480x420')
+        tk.Label(dialog,text='실행할 앱을 선택하세요',font=('맑은 고딕',14,'bold')).pack(pady=10)
+        query=tk.StringVar()
+        ttk.Entry(dialog,textvariable=query).pack(fill='x',padx=15,pady=4)
+        listing=tk.Listbox(dialog,exportselection=False);listing.pack(fill='both',expand=True,padx=15,pady=5)
+        names=[]
+        def render(*args):
+            listing.delete(0,'end')
+            for name in names:
+                if normalize(query.get()) in normalize(name):listing.insert('end',name)
+        query.trace_add('write',render)
+        def load():
+            try: found=sorted({a[0] for a in installed_apps() if not blocked(a[0])},key=str.casefold)
+            except Exception: found=[]
+            self.events.put(('app_list_loaded',(dialog,listing,found)))
+        self.app_list_render=(dialog,names,render)
+        names.extend(suggestions);render()
+        threading.Thread(target=load,daemon=True).start()
+        def launch():
+            index=listing.curselection()
+            if not index:return
+            name=listing.get(index[0])
+            if messagebox.askyesno('앱 실행',f'{name} 실행을 요청할까요?',parent=dialog):
+                self.worker.typed.put(name+' 실행해 줘')
+                dialog.destroy()
+        tk.Button(dialog,text='선택 앱 실행',command=launch).pack(pady=8)
 
     def speech_model_settings(self):
         self.cancel_auto_hide()
@@ -1133,6 +1266,16 @@ class UI:
                     self.reference_url=text
                     self.source_button.config(state='normal' if text else 'disabled')
                 elif kind=='reference_help': self.reference_help()
+                elif kind=='voice_catalog': self.voice_catalog=text
+                elif kind=='app_result':
+                    status,name=text
+                    self.app_indicator.set('APP LINK  /  '+name+' · '+{'running':'프로세스 확인','requested':'실행 요청','missing':'찾지 못함','failed':'실패','blocked':'제한','unverified':'미확인'}.get(status,status))
+                elif kind in ('app_picker','app_suggestions'): self.app_picker(text)
+                elif kind=='app_list_loaded':
+                    dialog,listing,names=text
+                    if dialog.winfo_exists() and getattr(self,'app_list_render',(None,))[0] is dialog:
+                        _,items,render=self.app_list_render
+                        items[:]=names;render()
                 elif kind=='chrome_confirm':
                     self.cancel_auto_hide()
                     self.root.deiconify();self.root.lift()
