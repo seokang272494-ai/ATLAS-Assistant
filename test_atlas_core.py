@@ -23,6 +23,27 @@ class CoreTests(unittest.TestCase):
         self.assertIsNone(features.app_request('크롬 켜지 마'))
         self.assertEqual(core.correct_app('크로움'),'크롬')
 
+    def test_natural_entry_requests(self):
+        for phrase,name in (
+            ('크롬에 들어가 줘','크롬'),
+            ('크롬 켜 줘','크롬'),
+            ('롤 들어가 줘','롤'),
+            ('롤에 접속해 줘','롤'),
+            ('발로 들어가 줘','발로'),
+            ('발로 좀 켜 줘','발로'),
+            ('발로에 들어가 줘','발로'),
+            ('얼불춤 한번 틀어 줘','얼불춤'),
+            ('디스코드 열어 줄 수 있어','디스코드'),
+            ('유튜브에 들어가 줘','유튜브'),
+            ('네이버로 들어가 줘','네이버'),
+            ('프로그램 크롬 실행','크롬'),
+        ):
+            self.assertEqual(features.app_request(phrase),name,phrase)
+        for phrase in ('롤 들어가지 마','발로 켜지 마','크롬에 접속하지 마','롤에 들어가는 방법 알려 줘'):
+            self.assertIsNone(features.app_request(phrase),phrase)
+        self.assertEqual(core.chrome_voice_intent('크롬에 들어가 줘'),'open')
+        self.assertEqual(core.chrome_voice_intent('그럼 들어가 줘'),'confirm')
+
     def test_chrome_voice_confusions(self):
         for phrase in ('크롬','Chrome','크롬 켜 줘','그롬 좀 열어 줘','크럼 실행해 줘'):
             self.assertEqual(core.chrome_voice_intent(phrase),'open',phrase)
