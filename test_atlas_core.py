@@ -26,6 +26,17 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(payload['messages'][1]['content'],'고려에 대해 알려 줘')
             self.assertEqual(payload['messages'][-1]['content'],'그 다음은?')
 
+    def test_dialogue_controls_and_generic_voices(self):
+        for phrase in ('대화 시작','대화 시작해 줘','대화하자'):
+            self.assertEqual(core.dialogue_control(phrase),'start')
+        for phrase in ('대화 종료','대기해','그만'):
+            self.assertEqual(core.dialogue_control(phrase),'end')
+        self.assertEqual(core.dialogue_control('마이크 꺼 줘'),'pause')
+        self.assertIsNone(core.dialogue_control('대화 종료라는 뜻이 뭐야'))
+        self.assertEqual(core.selected_ai_model('qwen3:4b-instruct'),'qwen3:4b-instruct')
+        self.assertEqual(core.VOICE_PRESETS['밝고 경쾌한 여성'],'F2')
+        self.assertTrue(set(core.VOICE_PRESETS.values()).issubset(core.NEURAL_VOICES))
+
     def test_repeated_wake(self):
         self.assertEqual(core.wake_command('헤이 아틀라스, 아틀라스, 타이머'), '타이머')
         self.assertIsNone(core.wake_command('오늘은 날씨가 좋다'))
