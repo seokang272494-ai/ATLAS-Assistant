@@ -99,7 +99,7 @@ class Assistant:
         except Exception:
             logging.exception('TTS initialization failed')
         if not self.korean_voice:
-            self.emit('notice','한국어 Windows 음성이 없습니다. 화면 안내 또는 알림음을 사용합니다.')
+            self.emit('notice','한국어 Windows 음성이 없습니다. 설정의 진단 탭에서 답변을 확인할 수 있습니다.')
 
     def say(self, text):
         self.emit('answer', text)
@@ -116,6 +116,8 @@ class Assistant:
                 self.engine.setProperty('volume',.92)
                 spoken=re.sub(r'[*#`_]', '', text)[:650]
                 spoken=re.sub(r'\s+',' ',spoken).strip()
+                for pattern,word in ((r'\bGoogle Chrome\b','구글 크롬'),(r'\bVALORANT\b','발로란트'),(r'\bLeague of Legends\b','리그 오브 레전드'),(r'\bA Dance of Fire and Ice\b','얼불춤'),(r'\bDiscord\b','디스코드'),(r'\bATLAS\b','아틀라스')):
+                    spoken=re.sub(pattern,word,spoken,flags=re.I)
                 # Separate complete sentences to allow the installed voice to
                 # apply its own punctuation and pauses.
                 for phrase in re.split(r'(?<=[.!?。])\s+',spoken):
@@ -346,8 +348,19 @@ class Assistant:
         if voice:
             chrome=chrome_voice_intent(text)
             if chrome=='confirm':
-                self.emit('chrome_confirm','')
-                self.emit('answer','크롬을 열라는 말인가요? 화면에서 확인해 주세요.')
+                if not self.korean_voice:
+                    self.emit('chrome_confirm','')
+                    self.emit('answer','크롬을 열라는 말인가요? 화면에서 확인해 주세요.')
+                    return
+                self.say('크롬을 열까요? 네 또는 아니요라고 말씀해 주세요.')
+                if self.stop.is_set() or self.paused.is_set() or self.reset_mic.is_set() or not self.typed.empty():return
+                self.emit('state','듣는 중 · 실행 확인')
+                reply=self.transcribe(self.capture(timeout=5))
+                if self.stop.is_set() or self.paused.is_set() or self.reset_mic.is_set() or not self.typed.empty():return
+                if normalize(reply) in ('네','예','응','맞아','맞아요','열어줘','크롬열어줘'):
+                    self.request_app('크롬')
+                else:
+                    self.say('실행하지 않았습니다.')
                 return
             if chrome=='open':
                 text='크롬 열어 줘'
