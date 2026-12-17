@@ -20,8 +20,8 @@ from collections import deque
 
 from jarvis_version import VERSION
 import jarvis_updater
-from jarvis_core import NEURAL_VOICES, NEURAL_QUALITY, NEURAL_PACKAGE, VOICE_PRESETS, dialogue_control, wake_command, classify, local_ai, normalize, speech_mode, speech_segment_usable, chrome_voice_intent, correct_app, extra_command, AI_MODELS, selected_ai_model, installed_ai_models, pull_ai_model, PREFERENCE_OPTIONS, PREFERENCE_LABELS, read_preferences, write_preferences, preference_command
-from jarvis_features import CITIES, weather_request, weather, app_request, open_app, launch_app, app_status, installed_apps, blocked, ALIASES, reference_request, reference_lookup, REFERENCE_TOPICS
+from jarvis_core import NEURAL_VOICES, NEURAL_QUALITY, NEURAL_PACKAGE, VOICE_PRESETS, dialogue_control, flexible_builtin, intent_worth_checking, intent_candidate, wake_command, classify, local_ai, normalize, speech_mode, speech_segment_usable, chrome_voice_intent, correct_app, extra_command, AI_MODELS, selected_ai_model, installed_ai_models, pull_ai_model, PREFERENCE_OPTIONS, PREFERENCE_LABELS, read_preferences, write_preferences, preference_command
+from jarvis_features import CITIES, weather_request, weather, app_request, open_app, launch_app, app_status, installed_apps, blocked, match_app, ALIASES, reference_request, reference_lookup, REFERENCE_TOPICS
 
 BASE = Path(__file__).resolve().parent
 CONFIG = BASE / 'settings.json'
@@ -466,13 +466,14 @@ class Assistant:
         self.emit('wake_stats' if standby else 'speech_stats', f'{"호출" if standby else "명령"} · 말 끝 대기 {endpoint:.2f}초 / 변환 {done-started:.2f}초 · '+self.last_capture_stats)
         return result
 
-    def execute(self, text, voice=False):
+    def execute(self, text, voice=False, interpreted=False):
         self.dialogue_turn=False
         if voice:
             remainder=wake_command(text)
             if remainder is not None:
                 text=remainder
             if not text.strip(): return
+        text=flexible_builtin(text) or text
         k = normalize(text)
         control=dialogue_control(text)
         if control=='start':
@@ -528,7 +529,7 @@ class Assistant:
             self.emit('app_picker',[])
             self.say('설치된 앱 목록을 화면에서 확인할 수 있습니다.')
             return
-        if k in ('다시실행','다시실행해줘','다시켜줘','앱다시실행','앱다시실행해줘','다시해줘'):
+        if k in ('다시실행','다시실행해줘','다시켜줘','앱다시실행','앱다시실행해줘','다시해줘','그거다시켜줘','그앱다시열어줘','방금그앱다시실행해줘'):
             if self.last_app:
                 self.request_app(self.last_app)
             else: self.say('다시 실행할 앱 이름을 먼저 알려 주세요.')
@@ -648,8 +649,30 @@ class Assistant:
         if app:
             web_alias = {'유튜브':'youtube','youtube':'youtube','구글':'google','google':'google','네이버':'naver','naver':'naver','계산기':'calculator','메모장':'notepad','인터넷':'browser','브라우저':'browser'}
             if app in web_alias: action = web_alias[app]
-        if self.conversation_active and app and app not in ALIASES and app not in ('유튜브','youtube','구글','google','네이버','naver','인터넷','브라우저'):
-            # In dialogue, an unknown phrase ending in a launch verb may be ordinary speech.
+        known_target=bool(app and (app in ALIASES or app in web_alias))
+        if app and not known_target and not blocked(app):
+            try:
+                known_target=match_app(app,installed_apps()) is not None
+            except (OSError,ValueError):
+                pass
+        c=config()
+        if (not interpreted and action=='ai' and not known_target and not self.conversation_active
+                and not (app and blocked(app)) and c.get('ai_enabled',False)
+                and c.get('flexible_intents',True) and intent_worth_checking(text)):
+            self.emit('state','명령 의미 확인 중')
+            try:
+                proposal=intent_candidate(text,selected_ai_model(c.get('ai_model','gemma3:1b')))
+            except (OSError,ValueError,KeyError,TypeError):
+                proposal=None
+            if self.stop.is_set() or (voice and (self.paused.is_set() or self.reset_mic.is_set() or not self.typed.empty())):
+                return
+            if proposal:
+                # All model-inferred actions require a separate affirmative
+                # confirmation. The model cannot supply executable arguments.
+                self.emit('intent_confirm',proposal)
+                self.say(proposal+'라는 뜻인가요? 화면에서 확인해 주세요.')
+                return
+        if self.conversation_active and app and not known_target and not blocked(app):
             app=None
         if app and action not in ('youtube','google','naver','calculator','notepad','sleep','pause') and app not in ('인터넷','브라우저'):
             self.request_app(app)
@@ -1331,12 +1354,13 @@ class UI:
             return
         dialog = tk.Toplevel(self.root)
         dialog.title('ATLAS · AI 대화 설정')
-        dialog.geometry('550x440')
+        dialog.geometry('550x480')
         dialog.transient(self.settings_window if self.settings_visible() else self.root)
         dialog.grab_set()
         c = config()
         enabled = tk.BooleanVar(value=bool(c.get('ai_enabled', False)))
         conversation=tk.BooleanVar(value=bool(c.get('conversation_mode',True)))
+        flexible=tk.BooleanVar(value=bool(c.get('flexible_intents',True)))
         model = tk.StringVar(value=selected_ai_model(c.get('ai_model','gemma3:1b')))
         tk.Label(dialog,text='로컬 AI 대화 · 선택 기능',font=('맑은 고딕',14,'bold')).pack(pady=12)
         tk.Label(dialog,text='일반 지식과 학습 질문에 답변합니다. 답변은 틀릴 수 있습니다.\nAI 답변은 컴퓨터 명령으로 실행되지 않습니다.\n최근 대화 맥락은 메모리에만 유지됩니다.',justify='left').pack(pady=5)
@@ -1344,9 +1368,10 @@ class UI:
         ttk.Combobox(dialog,textvariable=model,values=list(AI_MODELS),state='readonly',width=23).pack(pady=5)
         tk.Label(dialog,text='추천: qwen3:4b-instruct (2.5GB)\n작은 PC: qwen2.5:3b (1.9GB)').pack()
         tk.Checkbutton(dialog,text='자연스러운 연속 대화 (일반 모드 최대 5회)',variable=conversation).pack(pady=4)
+        tk.Checkbutton(dialog,text='AI 명령 의미 분석 (불확실한 실행은 확인)',variable=flexible).pack(pady=3)
         tk.Label(dialog,text='음성으로 대화 시작 → 최대 10회 추가 발화 / 대화 종료로 즉시 대기',wraplength=480).pack()
         def save():
-            self.change_setting(ai_enabled=bool(enabled.get()),ai_model=selected_ai_model(model.get()),conversation_mode=bool(conversation.get()),followup=bool(conversation.get()) or bool(self.followup_enabled.get()))
+            self.change_setting(ai_enabled=bool(enabled.get()),ai_model=selected_ai_model(model.get()),conversation_mode=bool(conversation.get()),flexible_intents=bool(flexible.get()),followup=bool(conversation.get()) or bool(self.followup_enabled.get()))
             if conversation.get(): self.followup_enabled.set(True)
             self.worker.history_reset.set()
         def check():
@@ -1624,6 +1649,13 @@ class UI:
                     if dialog.winfo_exists() and getattr(self,'app_list_render',(None,))[0] is dialog:
                         _,items,render=self.app_list_render
                         items[:]=names;render()
+                elif kind=='intent_confirm':
+                    self.cancel_auto_hide()
+                    self.root.deiconify();self.root.lift()
+                    if messagebox.askyesno('ATLAS · 명령 확인',f'다음 명령을 실행할까요?\n\n{text}',parent=self.root):
+                        self.worker.typed.put(text)
+                    else:
+                        self.answer.set('명령을 취소했습니다.')
                 elif kind=='chrome_confirm':
                     self.cancel_auto_hide()
                     self.root.deiconify();self.root.lift()
