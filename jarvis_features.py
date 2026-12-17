@@ -52,7 +52,7 @@ REFERENCE_TOPICS = {
     '확률': '확률', '로그': '로그', '지수함수': '지수 함수',
     '태양계': '태양계', '지구': '지구', '달': '달', '목성': '목성',
     '토성': '토성', '블랙홀': '블랙홀', '은하': '은하', '우주': '우주',
-    '고려': '고려', '조선': '조선', '세종대왕': '세종대왕',
+    '고려': '고려', '조선': '조선', '세종대왕': '세종 (조선)',
     '훈민정음': '훈민정음', '신라': '신라', '백제': '백제', '고구려': '고구려',
     '산업혁명': '산업 혁명', '르네상스': '르네상스',
     '프랑스혁명': '프랑스 혁명', '민주주의': '민주주의',
@@ -78,7 +78,7 @@ def reference_request(text):
         if body.endswith(suffix):
             topic=body[:-len(suffix)]
             if topic.endswith(('을','를')): topic=topic[:-1]
-            if topic.endswith('에대해'): topic=topic[:-4]
+            if topic.endswith('에대해'): topic=topic[:-len('에대해')]
             return REFERENCE_TOPICS.get(topic, '')
     return None
 
