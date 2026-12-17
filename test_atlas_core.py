@@ -23,6 +23,15 @@ class CoreTests(unittest.TestCase):
         self.assertIsNone(features.app_request('크롬 켜지 마'))
         self.assertEqual(core.correct_app('크로움'),'크롬')
 
+    def test_chrome_voice_confusions(self):
+        for phrase in ('크롬','Chrome','크롬 켜 줘','그롬 좀 열어 줘','크럼 실행해 줘'):
+            self.assertEqual(core.chrome_voice_intent(phrase),'open',phrase)
+        for phrase in ('그럼','그럼 켜 줘','그럼 좀 열어 줘'):
+            self.assertEqual(core.chrome_voice_intent(phrase),'confirm',phrase)
+        for phrase in ('그럼 내일은 어때','크롬 켜지 마','크롬은 뭐야','그럼 날씨 알려 줘'):
+            self.assertIsNone(core.chrome_voice_intent(phrase),phrase)
+        self.assertEqual(core.correct_app('그럼'),'그럼')
+
     def test_game_aliases(self):
         apps=[
             ('League of Legends','app','league'),
