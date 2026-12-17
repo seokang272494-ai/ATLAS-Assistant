@@ -70,6 +70,17 @@ class CoreTests(unittest.TestCase):
             self.assertIsNone(core.intent_candidate('크롬 켜지 말아 줘','qwen2.5:3b'))
             request.assert_not_called()
 
+    def test_extended_recognition_models(self):
+        self.assertIn('large-v3-turbo',core.SPEECH_MODELS)
+        self.assertEqual(core.speech_model_candidates('large-v3-turbo'),('large-v3-turbo','small','base'))
+        self.assertEqual(core.speech_model_candidates('large-v3-turbo',True),('small','base'))
+        self.assertEqual(core.speech_model_candidates('invalid'),('small','base'))
+        mode=core.speech_mode('balanced')
+        self.assertIn('hotwords',core.speech_decode_options(mode,hotwords=True,samples=16000))
+        for flags in ({'standby':True},{'conversation':True},{'confirmation':True}):
+            self.assertNotIn('hotwords',core.speech_decode_options(mode,hotwords=True,samples=16000,**flags))
+        self.assertEqual(core.speech_decode_options(mode,confirmation=True)['beam_size'],1)
+
     def test_repeated_wake(self):
         self.assertEqual(core.wake_command('헤이 아틀라스, 아틀라스, 타이머'), '타이머')
         self.assertIsNone(core.wake_command('오늘은 날씨가 좋다'))
