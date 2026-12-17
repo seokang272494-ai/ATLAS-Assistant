@@ -262,3 +262,63 @@ def local_ai(text, model, history, preferences=None):
     history.extend([{'role':'user','content':text},{'role':'assistant','content':answer}])
     del history[:-8]
     return answer
+
+
+# Optional neural output in an isolated Python environment. The app never
+# sends speech/text to a remote inference service. Only built-in voices.
+NEURAL_VOICES = tuple(f'{gender}{i}' for gender in ('M','F') for i in range(1,6))
+NEURAL_SPEEDS = {'차분하게':.95,'자연스럽게':1.05,'빠르게':1.18}
+NEURAL_PACKAGE = 'supertonic==1.3.1'
+
+def neural_voice_options(voice,rate):
+    return (voice if voice in NEURAL_VOICES else 'M1', NEURAL_SPEEDS.get(rate,1.05))
+
+def neural_synthesize(tts, text, voice='M1', rate='자연스럽게'):
+    import numpy as np
+    import io
+    import wave
+    voice,speed=neural_voice_options(voice,rate)
+    text=text.strip()[:650]
+    if not text: raise ValueError('Empty utterance')
+    samples,_=tts.synthesize(text,voice_style=tts.get_voice_style(voice_name=voice),
+                            lang='ko',total_steps=6,speed=speed,silence_duration=.22)
+    samples=np.asarray(samples,dtype=np.float32).squeeze()
+    sr=int(tts.sample_rate)
+    if samples.ndim!=1 or not 8000<=sr<=96000 or not 0<len(samples)<=sr*120 or not np.all(np.isfinite(samples)):
+        raise ValueError('Invalid generated audio')
+    buffer=io.BytesIO()
+    with wave.open(buffer,'wb') as out:
+        out.setnchannels(1);out.setsampwidth(2);out.setframerate(sr)
+        out.writeframes((np.clip(samples,-1,1)*32767).astype('<i2').tobytes())
+    return buffer.getvalue()
+
+def neural_worker(prepare=False):
+    import sys
+    import base64
+    import contextlib
+    # Keep the protocol separate from any package progress messages.
+    protocol=sys.stdout
+    with contextlib.redirect_stdout(sys.stderr):
+        from supertonic import TTS
+        engine=TTS(model='supertonic-3',model_dir=str(Path(__file__).resolve().parent/'neural-voice-model'),auto_download=prepare)
+        if prepare:
+            neural_synthesize(engine,'안녕하세요. 아틀라스입니다.')
+            return
+    print('READY',file=protocol,flush=True)
+    for line in sys.stdin:
+        try:
+            if len(line)>8192: raise ValueError('Input too long')
+            data=json.loads(line)
+            with contextlib.redirect_stdout(sys.stderr):
+                audio=neural_synthesize(engine,data['text'],data.get('voice'),data.get('rate'))
+            result={'wav':base64.b64encode(audio).decode('ascii')}
+        except Exception:
+            result={'error':'Synthesis failed'}
+        print(json.dumps(result),file=protocol,flush=True)
+
+if __name__=='__main__':
+    import sys
+    if sys.argv[1:]==['--prepare-neural-voice']:
+        neural_worker(prepare=True)
+    elif sys.argv[1:]==['--neural-voice-worker']:
+        neural_worker()
