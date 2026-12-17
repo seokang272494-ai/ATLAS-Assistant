@@ -44,6 +44,15 @@ def weather(city, day, fetch=None):
 
 ALIASES={
  '크롬':('googlechrome','chrome'), '구글크롬':('googlechrome','chrome'), '엣지':('microsoftedge','edge'), '마이크로소프트엣지':('microsoftedge','edge'), '카카오톡':('카카오톡','kakaotalk'), '카톡':('카카오톡','kakaotalk'), '디스코드':('discord','디스코드'), '스팀':('steam','스팀'), '워드':('word','microsoftword','word2016','word2019'), '엑셀':('excel','microsoftexcel'), '파워포인트':('powerpoint','microsoftpowerpoint'), '피피티':('powerpoint','microsoftpowerpoint'), '한글':('한글','한컴오피스한글','한글2024','한글2022','한글2020'), '스포티파이':('spotify','스포티파이'), '줌':('zoom','zoomworkplace'), '팀즈':('microsoftteams','teams'), '파일탐색기':('파일탐색기','fileexplorer'), '탐색기':('파일탐색기','fileexplorer'), '그림판':('그림판','paint'), '메모장':('메모장','notepad'), '계산기':('계산기','calculator'), '챗지피티':('chatgpt',), '챗gpt':('chatgpt',), '롤':('leagueoflegends','리그오브레전드'), '리그오브레전드':('leagueoflegends','리그오브레전드')}
+# Game shortcuts are resolved from locally registered applications only.
+GAME_NAMES = {
+    'leagueoflegends': ('leagueoflegends','리그오브레전드','lol','롤'),
+    'valorant': ('valorant','발로란트','발로'),
+    'adanceoffireandice': ('adanceoffireandice','불과얼음의춤','얼음과불의춤','얼불춤','adofai'),
+}
+GAME_ALIASES = {alias: names for names in GAME_NAMES.values() for alias in names}
+ALIASES.update(GAME_ALIASES)
+
 BLOCK=('powershell','commandprompt','명령프롬프트','registryeditor','레지스트리','terminal','터미널','uninstall','제거','관리자','administrator','task scheduler','작업스케줄러','제어판','controlpanel','windowssecurity','windows보안','설치','installer','setup','제어','systemconfiguration','시스템구성','서비스','services','컴퓨터관리','computer management','taskmanager','작업관리자','settings','설정','remote desktop','원격데스크톱')
 
 def app_request(text):
@@ -62,6 +71,12 @@ def match_app(query, apps):
     k=normalize(query)
     if not k or blocked(k): return None
     candidates=ALIASES.get(k,(k,))
+    # Known game names in Korean and English refer to the same title.
+    # Prefer a registered app, then an existing Start-menu or desktop shortcut.
+    if k in GAME_ALIASES:
+        good=[a for a in apps if not blocked(a[0]) and normalize(a[0]) in candidates]
+        if not good: return None
+        return min(good,key=lambda a:(0 if a[1]=='app' else 1,candidates.index(normalize(a[0]))))
     # Prefer exact display-name matches; never guess from ambiguous matches.
     good=[a for a in apps if not blocked(a[0]) and normalize(a[0]) in candidates]
     if not good:
@@ -70,6 +85,35 @@ def match_app(query, apps):
     names={normalize(a[0]) for a in good}
     if len(names)>1: return None
     return good[0]
+
+def desktop_game_shortcuts():
+    """Find existing shortcuts only, not arbitrary executables or new downloads."""
+    roots=[]
+    try:
+        import pythoncom, win32com.client
+        pythoncom.CoInitialize()
+        try:
+            shell=win32com.client.Dispatch('WScript.Shell')
+            roots.append(Path(str(shell.SpecialFolders('Desktop'))))
+        finally: pythoncom.CoUninitialize()
+    except Exception: pass
+    for env in ('USERPROFILE','PUBLIC','OneDrive'):
+        if os.environ.get(env): roots.append(Path(os.environ[env])/'Desktop')
+    apps=[]
+    for root in dict.fromkeys(roots):
+        for path in root.glob('*'):
+            if path.suffix.lower() not in ('.lnk','.url') or normalize(path.stem) not in GAME_ALIASES or not path.is_file():
+                continue
+            if path.suffix.lower()=='.url':
+                # Only existing Steam game shortcuts with an exact, known game ID.
+                try:
+                    content=path.read_text(encoding='utf-8-sig')
+                    url=next((line[4:].strip() for line in content.splitlines() if line.startswith('URL=')),'')
+                except (OSError,UnicodeError): continue
+                if normalize(path.stem) not in GAME_NAMES['adanceoffireandice'] or url!='steam://rungameid/977950':
+                    continue
+            apps.append((path.stem,'link',str(path)))
+    return apps
 
 def installed_apps():
     apps=[]
@@ -93,12 +137,16 @@ def installed_apps():
         for path in (Path(root)/'Microsoft/Windows/Start Menu/Programs').rglob('*.lnk'):
             if not blocked(path.stem) and not any(blocked(part) for part in path.parts[-3:-1]):
                 apps.append((path.stem,'link',str(path)))
+    apps.extend(desktop_game_shortcuts())
     return apps
 
 def open_app(query):
     if blocked(query): return '시스템 관리 도구는 음성으로 실행하지 않습니다.'
     a=match_app(query,installed_apps())
-    if a is None: return f'{query} 앱을 확실히 찾지 못했습니다. 시작 메뉴에 표시된 정확한 앱 이름으로 다시 말해 주세요.'
+    if a is None:
+        if normalize(query) in GAME_ALIASES:
+            return '설치된 게임 바로가기를 찾지 못했습니다. 게임의 바탕화면 또는 시작 메뉴 바로가기를 확인해 주세요.'
+        return f'{query} 앱을 확실히 찾지 못했습니다. 시작 메뉴에 표시된 정확한 앱 이름으로 다시 말해 주세요.'
     name,kind,target=a
     if kind=='app':
         import subprocess
