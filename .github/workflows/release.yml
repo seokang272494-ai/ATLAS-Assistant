@@ -3,20 +3,67 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: [jarvis_version.py]
+    paths: [atlas-source.zip, jarvis_version.py]
 permissions:
   contents: write
+concurrency:
+  group: atlas-release-main
+  cancel-in-progress: false
 jobs:
   release:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Import the initial validated source archive
+        id: bootstrap
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib, os, zipfile
+          from pathlib import Path
+          files = ('jarvis.py','jarvis_core.py','jarvis_features.py','setup_model.py','jarvis_version.py','jarvis_updater.py','jarvis_apply.py')
+          present = [Path(n).exists() for n in files]
+          if all(present):
+              imported = False
+          elif any(present):
+              raise ValueError('Partial source tree; refusing to overwrite')
+          else:
+              p = Path('atlas-source.zip')
+              if not p.is_file() or p.is_symlink() or p.stat().st_size > 8*1024*1024:
+                  raise ValueError('Initial source archive missing or too large')
+              if hashlib.sha256(p.read_bytes()).hexdigest() != '75dd810b47a5009c7aba6c8cf965568458d77fdd6357e95b1956f7682e008862':
+                  raise ValueError('Initial source archive SHA-256 mismatch')
+              with zipfile.ZipFile(p) as z:
+                  infos = z.infolist()
+                  if len(infos) != len(files) or {i.filename for i in infos} != set(files):
+                      raise ValueError('Unexpected archive contents')
+                  if any(i.is_dir() or i.file_size > 1024*1024 or (i.external_attr >> 16) & 0o170000 == 0o120000 for i in infos):
+                      raise ValueError('Invalid archive member')
+                  contents = {n: z.read(n) for n in files}
+              for n, data in contents.items():
+                  compile(data, n, 'exec')
+              for n, data in contents.items():
+                  Path(n).write_bytes(data)
+              imported = True
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print('imported='+str(imported).lower(), file=output)
+          PY
+      - name: Store the imported sources in the repository
+        if: steps.bootstrap.outputs.imported == 'true'
+        shell: bash
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- jarvis.py jarvis_core.py jarvis_features.py setup_model.py jarvis_version.py jarvis_updater.py jarvis_apply.py
+          git commit -m 'Import ATLAS 0.7.1 source files'
+          git push origin HEAD:main
       - name: Build validated update archive
         id: pack
         shell: bash
         run: |
           python - <<'PY'
-          import os, re, zipfile
+          import os, re, zipfile, subprocess
           from pathlib import Path
           files = ('jarvis.py','jarvis_core.py','jarvis_features.py','setup_model.py','jarvis_version.py','jarvis_updater.py','jarvis_apply.py')
           match = re.fullmatch(r"VERSION\s*=\s*['\"](\d{1,5}\.\d{1,5}\.\d{1,5})['\"]\s*", Path('jarvis_version.py').read_text())
@@ -33,14 +80,16 @@ jobs:
               raise ValueError('Archive too large')
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               print('tag=v'+match.group(1), file=output)
+              print('target='+subprocess.check_output(['git','rev-parse','HEAD'], text=True).strip(), file=output)
           PY
       - name: Publish new version (never replace an existing release)
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.pack.outputs.tag }}
+          TARGET: ${{ steps.pack.outputs.target }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release already exists. Use a new version."
             exit 0
           fi
-          gh release create "$TAG" JARVIS_release.zip --target "$GITHUB_SHA" --title "ATLAS $TAG" --notes "ATLAS desktop update. Installation requires approval in the app."
+          gh release create "$TAG" JARVIS_release.zip --target "$TARGET" --title "ATLAS $TAG" --notes "Initial online update test. Installation requires approval in the app."
