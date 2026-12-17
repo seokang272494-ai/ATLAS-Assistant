@@ -9,6 +9,12 @@ import jarvis_core as core
 import jarvis_features as features
 
 class CoreTests(unittest.TestCase):
+    def test_neural_voice_options(self):
+        self.assertEqual(core.neural_voice_options('M1','자연스럽게'),('M1',1.05))
+        self.assertEqual(core.neural_voice_options('F3','차분하게'),('F3',.95))
+        self.assertEqual(core.neural_voice_options('untrusted','unknown'),('M1',1.05))
+        self.assertEqual(len(core.NEURAL_VOICES),10)
+
     def test_repeated_wake(self):
         self.assertEqual(core.wake_command('헤이 아틀라스, 아틀라스, 타이머'), '타이머')
         self.assertIsNone(core.wake_command('오늘은 날씨가 좋다'))
