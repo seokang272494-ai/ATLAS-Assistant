@@ -12,12 +12,13 @@ import time
 import tkinter as tk
 from tkinter import messagebox, ttk, simpledialog
 import urllib.error
+import urllib.parse
 import webbrowser
 from collections import deque
 
 from jarvis_version import VERSION
 import jarvis_updater
-from jarvis_core import wake_command, classify, local_ai, normalize
+from jarvis_core import wake_command, classify, local_ai, normalize, speech_mode, correct_app, extra_command
 from jarvis_features import CITIES, weather_request, weather, app_request, open_app
 
 BASE = Path(__file__).resolve().parent
@@ -70,6 +71,8 @@ class Assistant:
         self.korean_voice = False
         self.history = []
         self.model = None
+        self.timer = None
+        self.timer_deadline = None
         self.np = self.sd = None
 
     def emit(self, kind, text):
@@ -130,6 +133,7 @@ class Assistant:
         silence = 0
         noise = 25.0
         voiced = 0
+        mode = speech_mode(c.get('speech_mode', 'balanced'))
         sensitivity = float(c.get('sensitivity', 3))
         floor = {1:100, 2:55, 3:30}.get(sensitivity,65)
         multiplier = {1:3.0, 2:2.2, 3:1.6}.get(sensitivity,2.2)
@@ -143,7 +147,7 @@ class Assistant:
                                dtype='int16', callback=callback):
             self._mic_error_shown = False
             while not self.stop.is_set() and not self.paused.is_set():
-                if not self.typed.empty() or self.reset_mic.is_set() or (standby and self.manual.is_set()):
+                if (self.timer_deadline is not None and time.monotonic() >= self.timer_deadline) or not self.typed.empty() or self.reset_mic.is_set() or (standby and self.manual.is_set()):
                     return None
                 if timeout is not None and time.monotonic() - start > timeout and not frames:
                     return None
@@ -168,7 +172,7 @@ class Assistant:
                     frames.append(raw)
                     silence = 0 if active else silence + 1
                     if active: voiced += 1
-                    if silence >= (6 if standby else 10) or len(frames) >= (100 if standby else 180):
+                    if silence >= (mode['wake_silence'] if standby else mode['command_silence']) or len(frames) >= (100 if standby else 180):
                         if voiced < 2:
                             frames.clear(); pre.clear(); silence = 0; voiced = 0
                             continue
@@ -184,14 +188,49 @@ class Assistant:
     def transcribe(self, wave, standby=False):
         if wave is None:
             return ''
-        segments, _ = self.model.transcribe(wave, language='ko', beam_size=3 if standby else 5,
-                                             condition_on_previous_text=False,
-                                             vad_filter=not standby, temperature=0.0,
-                                             hotwords='아틀라스, 헤이 아틀라스, Atlas' if standby else '카카오톡 크롬 디스코드 엑셀 파워포인트 날씨 기온')
-        return ' '.join(s.text.strip() for s in segments if s.no_speech_prob < .85).strip()
+        mode = speech_mode(config().get('speech_mode', 'balanced'))
+        options = dict(language='ko', beam_size=mode['wake_beam'] if standby else mode['command_beam'],
+                       condition_on_previous_text=False, vad_filter=(not standby and mode['vad']),
+                       temperature=0.0, hotwords='아틀라스, 헤이 아틀라스, Atlas, 크롬, 카카오톡, 날씨, 타이머' if standby else '카카오톡 크롬 디스코드 엑셀 파워포인트 날씨 기온 타이머 유튜브 네이버 구글 볼륨')
+        segments, _ = self.model.transcribe(wave, **options)
+        return ' '.join(s.text.strip() for s in segments if s.no_speech_prob < mode['prob']).strip()
 
     def execute(self, text):
         k = normalize(text)
+        extra = extra_command(text)
+        if extra is not None:
+            kind, value = extra
+            if kind == 'search':
+                site, query = value
+                # Explicit searches only, using fixed HTTPS destinations.
+                base = {'google':'https://www.google.com/search?q=', 'naver':'https://search.naver.com/search.naver?query=', 'youtube':'https://www.youtube.com/results?search_query='}[site]
+                ok = webbrowser.open(base + urllib.parse.quote_plus(query))
+                self.say('검색 결과를 브라우저에 열었습니다.' if ok else '브라우저를 열지 못했습니다.')
+            elif kind == 'volume':
+                try:
+                    # One small adjustment per explicit request.
+                    key = 0xAF if value == 'up' else 0xAE
+                    ctypes.windll.user32.keybd_event(key, 0, 0, 0)
+                    ctypes.windll.user32.keybd_event(key, 0, 2, 0)
+                    self.say('음량을 조절했습니다.')
+                except Exception:
+                    self.say('음량을 조절하지 못했습니다.')
+            elif kind == 'mute_prompt':
+                self.say('음소거 상태를 정확히 확인할 수 없어 Windows 음량 메뉴에서 설정해 주세요.')
+            elif kind == 'timer':
+                if self.timer is not None:
+                    self.say('이미 타이머가 있습니다. 먼저 타이머 취소라고 말해 주세요.')
+                    return
+                self.timer_deadline = time.monotonic() + value
+                self.timer = True
+                self.say(f'{value}초 타이머를 시작했습니다.')
+            elif kind == 'timer_cancel':
+                self.timer = None
+                self.timer_deadline = None
+                self.say('타이머를 취소했습니다.')
+            elif kind == 'timer_invalid':
+                self.say('타이머는 1초부터 24시간까지 설정할 수 있습니다.')
+            return
         if k in ('업데이트','업데이트해줘','업데이트확인','업데이트확인해줘','최신버전확인','새버전확인해줘','아틀라스업데이트해줘'):
             self.say('업데이트를 확인하겠습니다. 설치 전 화면에서 확인해 주세요.')
             self.emit('update_check', '')
@@ -208,6 +247,8 @@ class Assistant:
             return
         action, value = classify(text)
         app = app_request(text)
+        if app:
+            app = correct_app(app)
         if app:
             web_alias = {'유튜브':'youtube','youtube':'youtube','구글':'google','google':'google','네이버':'naver','naver':'naver','계산기':'calculator','메모장':'notepad','인터넷':'browser','브라우저':'browser'}
             if app in web_alias: action = web_alias[app]
@@ -265,6 +306,10 @@ class Assistant:
             logging.info('Speech model ready; listening')
             while not self.stop.is_set():
                 self.reset_mic.clear()
+                if self.timer_deadline is not None and time.monotonic() >= self.timer_deadline:
+                    self.timer = None
+                    self.timer_deadline = None
+                    self.emit('timer_done', '')
                 try: typed = self.typed.get_nowait()
                 except queue.Empty: typed = None
                 if typed is not None:
@@ -318,6 +363,23 @@ class Assistant:
                     if command:
                         self.emit('heard', command)
                         self.execute(command)
+                        # Short, bounded follow-up window; stop immediately on privacy controls.
+                        if config().get('followup', True):
+                            for _ in range(2):
+                                if (self.paused.is_set() or self.stop.is_set() or self.reset_mic.is_set()
+                                        or not self.typed.empty() or classify(command)[0] in ('sleep','pause')
+                                        or '업데이트' in normalize(command)):
+                                    break
+                                self.emit('state','추가 명령 대기 · 6초')
+                                nxt = self.transcribe(self.capture(timeout=6))
+                                if not nxt or self.paused.is_set() or self.stop.is_set() or self.reset_mic.is_set() or not self.typed.empty():
+                                    break
+                                command = wake_command(nxt)
+                                command = nxt if command is None else command
+                                if not command:
+                                    break
+                                self.emit('heard',command)
+                                self.execute(command)
                     else:
                         self.say('다시 불러 주세요.')
                     time.sleep(.15)
@@ -355,6 +417,7 @@ class UI:
         self.hide_timer = None
         self.voice_auto_hide = False
         self.auto_hide_enabled = tk.BooleanVar(value=bool(config().get('auto_hide', True)))
+        self.followup_enabled = tk.BooleanVar(value=bool(config().get('followup', True)))
         root.bind_all('<ButtonPress>', self.cancel_auto_hide, add='+')
         root.bind_all('<KeyPress>', self.cancel_auto_hide, add='+')
         root.title('ATLAS // 개인 음성 비서')
@@ -378,6 +441,7 @@ class UI:
         menu_button=tk.Menubutton(row,text='메뉴 ▾',width=9,relief='raised')
         menu=tk.Menu(menu_button,tearoff=False)
         menu.add_checkbutton(label='명령 후 자동 숨기기 (10초)',variable=self.auto_hide_enabled,command=self.save_auto_hide)
+        menu.add_checkbutton(label='연속 명령 듣기 (최대 2회)',variable=self.followup_enabled,command=lambda:self.change_setting(followup=bool(self.followup_enabled.get())))
         menu.add_separator()
         menu.add_command(label='완전 종료',command=self.request_quit)
         menu_button.config(menu=menu);menu_button.pack(side='left',padx=4)
@@ -404,6 +468,13 @@ class UI:
         tk.Label(settings,text='날씨 도시',bg='#0b1524',fg='white').grid(row=2,column=2,sticky='e')
         self.city=ttk.Combobox(settings,state='readonly',values=sorted(CITIES),width=9); self.city.grid(row=2,column=3,pady=3)
         self.city.set(config().get('city','부산')); self.city.bind('<<ComboboxSelected>>',lambda e:self.change_setting(city=self.city.get()))
+        tk.Label(settings,text='인식 모드',bg='#0b1524',fg='white').grid(row=3,column=0,sticky='w')
+        self.speech=ttk.Combobox(settings,state='readonly',values=['고속','균형','정밀'],width=10)
+        self.speech.grid(row=3,column=1,sticky='w',padx=5,pady=2)
+        modes=['fast','balanced','precise']
+        selected=config().get('speech_mode','balanced')
+        self.speech.current(modes.index(selected) if selected in modes else 1)
+        self.speech.bind('<<ComboboxSelected>>',lambda e:self.change_setting(speech_mode=modes[self.speech.current()]))
         settings.columnconfigure(1,weight=1)
         typedrow=tk.Frame(root,bg='#0b1524'); typedrow.pack(fill='x',padx=24,pady=5)
         self.input=tk.Entry(typedrow,font=('맑은 고딕',11));self.input.pack(side='left',fill='x',expand=True)
@@ -601,6 +672,9 @@ class UI:
                 elif kind in ('heard','wake_heard'): self.heard.set(text)
                 elif kind=='answer': self.answer.set(text[:650])
                 elif kind=='notice': self.notice.set(text)
+                elif kind=='timer_done':
+                    self.root.deiconify();self.root.lift();self.notice.set('타이머가 종료되었습니다.')
+                    self.root.bell()
                 elif kind=='update_check': self.check_update(True)
                 elif kind=='update_result': self.offer_update(*text)
                 elif kind=='update_ready':
