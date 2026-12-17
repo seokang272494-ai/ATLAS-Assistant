@@ -271,8 +271,31 @@ INTENT_COMMANDS = {
     'app_list':'앱 목록 보여 줘', 'app_check':'실행 확인', 'app_retry':'다시 실행',
 }
 
+def flexible_builtin(text):
+    k=normalize(text)
+    prefix=r'(?:(?:아틀라스|저기|혹시|그럼|그러면|지금|현재|오늘|일단|먼저|부탁인데))*'
+    suffix=r'(?:좀|조금)?(?:알려|말해|가르쳐|보여|확인해)(?:줘|주세요|주라|줄래|줄래요|줄수있어|줄수있니|줄수있을까|주실수있나요|주시겠어요|봐|볼래)?'
+    if re.fullmatch(prefix+r'(?:몇시(?:인지|인지좀|야|예요)?|시간(?:을|이|좀|이뭔지)?)'+r'(?:'+suffix+r')?',k):
+        return '지금 몇 시야'
+    if re.fullmatch(prefix+r'(?:날짜(?:를|가|좀)?|며칠인지|몇월며칠인지|무슨요일인지)'+r'(?:'+suffix+r')?',k):
+        return '오늘 날짜 알려 줘'
+    if re.fullmatch(prefix+r'(?:소리|음량|볼륨)(?:를|을)?(?:좀|조금|한번)?(?:높여|키워|올려)(?:줘|주세요|주라|줄래|줄수있어)?',k):
+        return '볼륨 올려 줘'
+    if re.fullmatch(prefix+r'(?:소리|음량|볼륨)(?:를|을)?(?:좀|조금|한번)?(?:낮춰|줄여|내려)(?:줘|주세요|주라|줄래|줄수있어)?',k):
+        return '볼륨 내려 줘'
+    if re.fullmatch(prefix+r'(?:타이머|알람)(?:를|을)?(?:좀|한번)?(?:취소해|취소|중지해|꺼)(?:줘|주세요|주라|줄래|줄수있어)?',k):
+        return '타이머 취소'
+    return None
+
+def intent_worth_checking(text):
+    k=normalize(text)
+    if not 3<=len(k)<=200: return False
+    if any(x in k for x in ('하지마','지마','말고','않','말라는','말라고','방법','어떻게','무슨뜻','뜻이','설명','예시','가정','만약','그리고','동시에','하지말','열지말','켜지말','접속하지','실행하지','들어가지','검색','찾아','다운로드','설치','삭제','비밀번호','관리자','터미널','명령어','명령프롬프트','파워셸')): return False
+    return bool(re.search(r'(?:열|켜|실행|접속|들어가|띄워|틀어|확인|알려|말해|보여|다시|시작|접근|사용할수있)',k)
+        and re.search(r'(?:줘|주세요|주라|줄래|줄수있|주실|주시|해봐|해|할래|볼래|부탁|해볼까|해주면|켜|열어|들어가)$',k))
+ 
 def intent_candidate(text, model):
-    if model not in AI_MODELS or not isinstance(text,str) or not 1<=len(text)<=300:
+    if model not in AI_MODELS or not isinstance(text,str) or not intent_worth_checking(text):
         return None
     instruction=('한국어 발화의 의도를 분류한다. 오직 사용자가 지금 명확히 요청한 단일 행동만 선택한다. '
         '질문, 부정, 가정, 인용, 방법 설명, 여러 행동, 모호한 말은 none이다. '
