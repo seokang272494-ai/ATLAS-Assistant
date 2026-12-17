@@ -1,0 +1,47 @@
+import io
+import json
+import threading
+import unittest
+from unittest.mock import patch
+import jarvis_core as core
+
+class CoreTests(unittest.TestCase):
+    def test_repeated_wake(self):
+        self.assertEqual(core.wake_command('헤이 아틀라스, 아틀라스, 타이머'), '타이머')
+        self.assertIsNone(core.wake_command('오늘은 날씨가 좋다'))
+
+    def test_timer(self):
+        self.assertEqual(core.extra_command('30분 타이머 설정해 줘'), ('timer',1800))
+        self.assertEqual(core.extra_command('타이머'), ('timer_help',''))
+
+    def test_model_selection(self):
+        self.assertEqual(core.selected_ai_model('gemma3:4b'), 'gemma3:4b')
+        self.assertEqual(core.selected_ai_model('unexpected'), 'gemma3:1b')
+
+    def test_local_models(self):
+        with patch.object(core, 'ollama_open', return_value=io.BytesIO(b'{"models":[{"name":"gemma3:1b"}]}')):
+            self.assertEqual(core.installed_ai_models(), {'gemma3:1b'})
+
+    def test_invalid_model_does_not_connect(self):
+        with patch.object(core, 'ollama_open') as request:
+            with self.assertRaises(ValueError):
+                core.local_ai('hello','unexpected',[])
+            request.assert_not_called()
+
+    def test_chat_keeps_short_history(self):
+        history=[]
+        for _ in range(6):
+            with patch.object(core, 'ollama_open', return_value=io.BytesIO(b'{"message":{"content":"test answer"}}')) as request:
+                self.assertEqual(core.local_ai('question','gemma3:1b',history),'test answer')
+                self.assertEqual(request.call_args.args[0],'/api/chat')
+        self.assertEqual(len(history),8)
+
+    def test_model_pull(self):
+        status=io.BytesIO(b'{"status":"downloading","total":100,"completed":50}\n{"status":"success"}\n')
+        messages=[]
+        with patch.object(core,'ollama_open',return_value=status), patch.object(core,'installed_ai_models',return_value={'gemma3:1b'}):
+            self.assertTrue(core.pull_ai_model('gemma3:1b',messages.append,threading.Event()))
+        self.assertIn('50%',messages[0])
+
+if __name__ == '__main__':
+    unittest.main()
