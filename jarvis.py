@@ -18,7 +18,7 @@ from collections import deque
 
 from jarvis_version import VERSION
 import jarvis_updater
-from jarvis_core import wake_command, classify, local_ai, normalize, speech_mode, speech_segment_usable, correct_app, extra_command, AI_MODELS, selected_ai_model, installed_ai_models, pull_ai_model, PREFERENCE_OPTIONS, PREFERENCE_LABELS, read_preferences, write_preferences, preference_command
+from jarvis_core import wake_command, classify, local_ai, normalize, speech_mode, speech_segment_usable, chrome_voice_intent, correct_app, extra_command, AI_MODELS, selected_ai_model, installed_ai_models, pull_ai_model, PREFERENCE_OPTIONS, PREFERENCE_LABELS, read_preferences, write_preferences, preference_command
 from jarvis_features import CITIES, weather_request, weather, app_request, open_app, reference_request, reference_lookup, REFERENCE_TOPICS
 
 BASE = Path(__file__).resolve().parent
@@ -271,6 +271,10 @@ class Assistant:
         options = dict(language='ko', beam_size=mode['wake_beam'] if standby else mode['command_beam'],
                        condition_on_previous_text=False, vad_filter=(not standby and mode['vad'] and len(wave) > 96000),
                        temperature=0.0, without_timestamps=True)
+        # Bias only short active commands toward familiar names; never inject
+        # a forced wake word into the always-listening standby decoder.
+        if not standby and len(wave) <= 80000:
+            options['hotwords']='크롬 Chrome 구글 크롬 카카오톡 디스코드 롤 발로란트 얼불춤'
         def decode(opts):
             segments, _ = self.model.transcribe(wave, **opts)
             return list(segments)
@@ -297,8 +301,17 @@ class Assistant:
         self.emit('speech_stats', f'마지막 인식: 말 끝 대기 {endpoint:.2f}초 / 변환 {done-started:.2f}초')
         return result
 
-    def execute(self, text):
+    def execute(self, text, voice=False):
         k = normalize(text)
+        if voice:
+            chrome=chrome_voice_intent(text)
+            if chrome=='confirm':
+                self.emit('chrome_confirm','')
+                self.emit('answer','크롬을 열라는 말인가요? 화면에서 확인해 주세요.')
+                return
+            if chrome=='open':
+                text='크롬 열어 줘'
+                k=normalize(text)
         self.emit('reference_source','')
         if self.history_reset.is_set():
             self.history.clear()
@@ -518,9 +531,9 @@ class Assistant:
                         continue
                     if command:
                         self.emit('heard', command)
-                        self.execute(command)
+                        self.execute(command,voice=True)
                         # Short, bounded follow-up window; stop immediately on privacy controls.
-                        if config().get('followup', True):
+                        if config().get('followup', True) and chrome_voice_intent(command)!='confirm':
                             for _ in range(2):
                                 if (self.paused.is_set() or self.stop.is_set() or self.reset_mic.is_set()
                                         or not self.typed.empty() or classify(command)[0] in ('sleep','pause')
@@ -536,7 +549,8 @@ class Assistant:
                                 if not command:
                                     break
                                 self.emit('heard',command)
-                                self.execute(command)
+                                self.execute(command,voice=True)
+                                if chrome_voice_intent(command)=='confirm': break
                     else:
                         self.say('다시 불러 주세요.')
                     time.sleep(.15)
@@ -1119,6 +1133,13 @@ class UI:
                     self.reference_url=text
                     self.source_button.config(state='normal' if text else 'disabled')
                 elif kind=='reference_help': self.reference_help()
+                elif kind=='chrome_confirm':
+                    self.cancel_auto_hide()
+                    self.root.deiconify();self.root.lift()
+                    if messagebox.askyesno('ATLAS · 명령 확인','크롬을 실행할까요?',parent=self.root):
+                        self.worker.typed.put('크롬 열어 줘')
+                    else:
+                        self.answer.set('명령을 취소했습니다.')
                 elif kind=='memory_manage': self.memory_manage()
                 elif kind=='memory_clear': self.memory_clear()
                 elif kind=='memory_set': self.memory_set(text)
