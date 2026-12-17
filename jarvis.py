@@ -147,7 +147,7 @@ class Assistant:
         if status=='running':
             self.say(f'네. {name}이 실행 중입니다.')
         elif status=='requested':
-            self.say(f'{name}을 열고 있어요. 실행이 완료됐는지는 아직 확인하지 못했습니다.')
+            self.say(f'{name} 실행 요청을 보냈어요. 아직 실행 완료는 확인되지 않았습니다. 실행 확인이라고 말씀하시면 다시 확인할게요.')
         elif status=='missing':
             if choices: self.emit('app_suggestions',choices)
             self.say(f'{name}을 찾지 못했어요. 앱 이름을 다시 말씀해 주세요. 설정의 앱 목록에서도 찾을 수 있습니다.')
@@ -399,6 +399,11 @@ class Assistant:
         return result
 
     def execute(self, text, voice=False):
+        if voice:
+            remainder=wake_command(text)
+            if remainder is not None:
+                text=remainder
+            if not text.strip(): return
         k = normalize(text)
         if voice:
             chrome=chrome_voice_intent(text)
@@ -543,7 +548,7 @@ class Assistant:
         app = app_request(text)
         if app:
             app = correct_app(app)
-        elif voice and k in ALIASES:
+        elif voice and (k in ALIASES or any(k in names for names in ALIASES.values())):
             app = correct_app(k)
         if app:
             web_alias = {'유튜브':'youtube','youtube':'youtube','구글':'google','google':'google','네이버':'naver','naver':'naver','계산기':'calculator','메모장':'notepad','인터넷':'browser','브라우저':'browser'}
