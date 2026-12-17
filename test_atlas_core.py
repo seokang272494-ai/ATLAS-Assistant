@@ -1,4 +1,6 @@
 import io
+import tempfile
+from pathlib import Path
 import json
 import threading
 import unittest
@@ -64,6 +66,36 @@ class CoreTests(unittest.TestCase):
             features.reference_lookup('unexpected',fetch)
         with self.assertRaises(ValueError):
             features.reference_lookup('광합성',lambda url:{'query':{'pages':[{'missing':True}]}})
+
+    def test_preference_commands(self):
+        self.assertEqual(core.preference_command('관심 과목은 한국사라고 기억해 줘'),('set',('subject','한국사')))
+        self.assertEqual(core.preference_command('답변은 짧게 기억해 줘'),('set',('length','짧게')))
+        self.assertEqual(core.preference_command('기본 공부 타이머는 50분 기억해 줘'),('set',('timer','50분')))
+        self.assertEqual(core.preference_command('공부 타이머 켜 줘'),('timer',None))
+        self.assertEqual(core.preference_command('기억 다 지워 줘'),('clear',None))
+        self.assertEqual(core.preference_command('내 비밀번호는 1234 기억해 줘'),('unsupported',None))
+        self.assertIsNone(core.preference_command('오늘 날씨 알려 줘'))
+
+    def test_preference_storage(self):
+        with tempfile.TemporaryDirectory() as root:
+            path=Path(root)/'preferences.json'
+            self.assertEqual(core.read_preferences(path),{})
+            core.write_preferences(path,{'subject':'한국사','length':'짧게','secret':'private','timer':'invalid'})
+            self.assertEqual(core.read_preferences(path),{'subject':'한국사','length':'짧게'})
+            self.assertNotIn('private',path.read_text(encoding='utf-8'))
+            core.write_preferences(path,{})
+            self.assertFalse(path.exists())
+
+    def test_preference_context(self):
+        context=core.preference_context({'subject':'한국사','length':'짧게','examples':'예시 포함','other':'untrusted'})
+        self.assertIn('한국사',context)
+        self.assertIn('1~2문장',context)
+        self.assertNotIn('untrusted',context)
+        with patch.object(core,'ollama_open',return_value=io.BytesIO(b'{"message":{"content":"answer"}}')) as request:
+            core.local_ai('question','gemma3:1b',[],{'length':'짧게'})
+            system=request.call_args.args[1]['messages'][0]['content']
+            self.assertIn(core.SYSTEM,system)
+            self.assertIn('1~2문장',system)
 
     def test_speech_confidence(self):
         mode=core.speech_mode('balanced')
