@@ -76,7 +76,6 @@ class Assistant:
         self.speech_device = 'cpu'
         self.speech_model_name = None
         self.noise_estimate = {}
-        self.input_signal = 0
         self.timer = None
         self.timer_deadline = None
         self.np = self.sd = None
@@ -487,7 +486,7 @@ class Assistant:
                         command = ''
                     else:
                         text = self.transcribe(self.capture(standby=True), standby=True)
-                        if text:
+                        if text and wake_command(text) is not None:
                             self.emit('wake_heard', text)
                         if self.reset_mic.is_set() or not self.typed.empty(): continue
                         if self.paused.is_set() or self.stop.is_set():
@@ -666,11 +665,22 @@ class UI:
         label(right,'02   /   COMMAND & RESPONSE',fg=muted,font=('Segoe UI',10,'bold')).pack(anchor='w',padx=18,pady=(15,12))
         self.heard=tk.StringVar(value='아틀라스라고 불러 보세요.')
         self.answer=tk.StringVar(value='음성 또는 텍스트로 명령할 수 있습니다.')
-        for title,var in [('YOU  /  인식한 말',self.heard),('ATLAS  /  응답',self.answer)]:
+        for title,var,height in [('YOU  /  인식한 말',self.heard,3),('ATLAS  /  응답',self.answer,8)]:
             label(right,title,fg=cyan if title.startswith('ATLAS') else muted,font=('Segoe UI',10,'bold')).pack(anchor='w',padx=18,pady=(5,3))
-            box=tk.Message(right,textvariable=var,width=300,bg='#17273b',fg='#e5eff8',font=('맑은 고딕',11),padx=12,pady=12,anchor='nw',justify='left')
-            box.pack(fill='x',padx=18,pady=(0,10))
-            box.bind('<Configure>',lambda e,w=box:w.configure(width=max(160,e.width-24)))
+            card=tk.Frame(right,bg='#17273b')
+            card.pack(fill='both' if height==8 else 'x',expand=(height==8),padx=18,pady=(0,8))
+            box=tk.Text(card,height=height,wrap='word',bg='#17273b',fg='#e5eff8',font=('맑은 고딕',11),padx=12,pady=8,relief='flat',bd=0)
+            bar=ttk.Scrollbar(card,orient='vertical',command=box.yview)
+            box.configure(yscrollcommand=bar.set)
+            bar.pack(side='right',fill='y')
+            box.pack(side='left',fill='both',expand=True)
+            def refresh_text(*args,widget=box,value=var):
+                widget.configure(state='normal')
+                widget.delete('1.0','end')
+                widget.insert('1.0',value.get())
+                widget.configure(state='disabled')
+            var.trace_add('write',refresh_text)
+            refresh_text()
         actions=tk.Frame(right,bg=panel);actions.pack(fill='x',padx=18,pady=8)
         button(actions,'AI 대화 설정',self.ai_settings).pack(side='left')
         self.reference_url=''
